@@ -30,7 +30,9 @@ class FFmpegCommandTests(unittest.TestCase):
         command = build_ffmpeg_command(source, _selection(), 12000)
 
         self.assertEqual(command.count("-i"), 1)
-        self.assertEqual(command[command.index("-i") + 1], source)
+        self.assertEqual(
+            command[command.index("-i") + 1],
+            source + "?pkt_size=1316&overrun_nonfatal=1&fifo_size=65536")
         mapped_pids = [
             command[index + 1]
             for index, value in enumerate(command[:-1])
@@ -44,16 +46,16 @@ class FFmpegCommandTests(unittest.TestCase):
         self.assertEqual(
             command[command.index("-dts_delta_threshold") + 1], "1")
         self.assertEqual(
-            command[command.index("-fps_mode:v") + 1], "passthrough")
+            command[command.index("-fps_mode:v") + 1], "cfr")
         self.assertNotIn("-timeout", command)
         self.assertNotIn("-copyts", command)
         self.assertNotIn("-use_wallclock_as_timestamps", command)
         self.assertNotIn("-itsoffset", command)
         self.assertNotIn("aresample=async=1:first_pts=0", command)
         self.assertNotIn("-r", command)
-        self.assertNotIn("cfr", command)
         self.assertFalse(any(value.startswith("fps=") for value in command))
-        self.assertEqual(command[-3:], ["-f", "mpegts", "udp://127.0.0.1:12000"])
+        self.assertEqual(command[-3:], [
+            "-f", "mpegts", "udp://127.0.0.1:12000?pkt_size=1316"])
 
     def test_udp_timestamp_discontinuity_correction_is_active_without_copyts_or_timeout(
             self):
@@ -63,6 +65,8 @@ class FFmpegCommandTests(unittest.TestCase):
         self.assertEqual(command.count("-i"), 1)
         self.assertEqual(
             command[command.index("-dts_delta_threshold") + 1], "1")
+        self.assertEqual(
+            command[command.index("-correct_ts_overflow") + 1], "0")
         self.assertNotIn("-copyts", command)
         self.assertNotIn("-timeout", command)
         mapped_pids = [
@@ -72,13 +76,23 @@ class FFmpegCommandTests(unittest.TestCase):
         ]
         self.assertEqual(mapped_pids, ["0:i:257", "0:i:258", "0:i:259"])
 
-    def test_file_inputs_also_keep_timestamp_discontinuity_correction_enabled(self):
-        command = build_ffmpeg_command("file:input.ts", _selection(), 12000)
+    def test_worker_rejects_unnormalized_grouped_config(self):
+        with self.assertRaisesRegex(ValueError, "must be normalized"):
+            build_ffmpeg_command(
+                "udp://127.0.0.1:5000", _selection(), 12000,
+                {"video": {"average_bitrate": 20000000}})
 
-        self.assertEqual(
-            command[command.index("-dts_delta_threshold") + 1], "1")
-        self.assertNotIn("-copyts", command)
-        self.assertNotIn("-timeout", command)
+    def test_file_inputs_also_keep_timestamp_discontinuity_correction_enabled(self):
+        for source in ("file:input.ts", "file:///tmp/input.ts", "/tmp/input.ts"):
+            for config in ({}, {"video_average_bitrate": 20000000}):
+                with self.subTest(source=source, config=config):
+                    command = build_ffmpeg_command(
+                        source, _selection(), 12000, config)
+                    self.assertEqual(command[command.index("-i") + 1], source)
+                    self.assertEqual(
+                        command[command.index("-dts_delta_threshold") + 1], "1")
+                    self.assertNotIn("-copyts", command)
+                    self.assertNotIn("-timeout", command)
 
     def test_debug_ffmpeg_timestamps_enables_low_volume_progress_reporting(self):
         command = build_ffmpeg_command(
@@ -107,9 +121,66 @@ class FFmpegCommandTests(unittest.TestCase):
         source = "udp://@239.1.2.3:5000?localaddr=192.0.2.25"
         command = build_ffmpeg_command(source, _selection(), 12000)
 
-        self.assertEqual(command[command.index("-i") + 1], source)
+        self.assertEqual(
+            command[command.index("-i") + 1],
+            source + "&pkt_size=1316&overrun_nonfatal=1&fifo_size=65536")
         self.assertNotIn("pipe:0", command)
-        self.assertEqual(command[-3:], ["-f", "mpegts", "udp://127.0.0.1:12000"])
+        self.assertEqual(command[-3:], [
+            "-f", "mpegts", "udp://127.0.0.1:12000?pkt_size=1316"])
+
+    def test_udp_fifo_size_is_estimated_from_video_bitrate(self):
+        source = "udp://127.0.0.1:5000?reuse=1&"
+        cases = (
+            (1000000, 65536),
+            (9856614, 65536),
+            (9856615, 65537),
+            (20000000, 132979),
+            (157705830, 1048576),
+        )
+        for bitrate, expected_fifo_size in cases:
+            with self.subTest(bitrate=bitrate):
+                command = build_ffmpeg_command(
+                    source, _selection(), 12000,
+                    {"video_average_bitrate": bitrate})
+                self.assertEqual(
+                    command[command.index("-i") + 1],
+                    source + "pkt_size=1316&overrun_nonfatal=1"
+                    f"&fifo_size={expected_fifo_size}")
+
+    def test_udp_fifo_estimate_is_bounded_and_warns_when_capped(self):
+        with self.assertLogs("avpipeline.ffmpeg_command", level="WARNING") as logs:
+            command = build_ffmpeg_command(
+                "udp://127.0.0.1:5000", _selection(), 12000,
+                {"id": "test", "video_average_bitrate": 157705831})
+
+        self.assertEqual(
+            command[command.index("-i") + 1],
+            "udp://127.0.0.1:5000?pkt_size=1316"
+            "&overrun_nonfatal=1&fifo_size=1048576")
+        self.assertIn("Channel [test]", logs.output[0])
+        self.assertIn("exceeds the limit of 1048576", logs.output[0])
+
+    def test_udp_source_options_override_defaults_without_duplicates(self):
+        sources = (
+            ("udp://127.0.0.1:5000?reuse=1&pkt_size=1400"
+             "&overrun_nonfatal=0&fifo_size=131072", ""),
+            ("udp://127.0.0.1:5000?fifo_size=131072",
+             "&pkt_size=1316&overrun_nonfatal=1"),
+        )
+        for source, added in sources:
+            with self.subTest(source=source):
+                with self.assertNoLogs("avpipeline.ffmpeg_command", level="WARNING"):
+                    command = build_ffmpeg_command(
+                        source, _selection(), 12000,
+                        {"video_average_bitrate": 200000000})
+                self.assertEqual(command[command.index("-i") + 1],
+                                 source + added)
+
+    def test_rejects_legacy_udp_fifo_setting(self):
+        with self.assertRaisesRegex(ValueError, "ffmpeg_udp_fifo_size.*remove"):
+            build_ffmpeg_command(
+                "udp://127.0.0.1:5000", _selection(), 12000,
+                {"ffmpeg_udp_fifo_size": 131072})
 
     def test_uses_channel_encoder_bitrate_and_gop_settings(self):
         config = {
@@ -254,7 +325,8 @@ class FFmpegCommandTests(unittest.TestCase):
     def test_emits_only_interleaved_mpegts_udp_not_hls_or_dash(self):
         command = build_ffmpeg_command("file:input.ts", _selection(), 12002)
 
-        self.assertEqual(command[-3:], ["-f", "mpegts", "udp://127.0.0.1:12002"])
+        self.assertEqual(command[-3:], [
+            "-f", "mpegts", "udp://127.0.0.1:12002?pkt_size=1316"])
         self.assertFalse(any("hls" in value.lower() or "dash" in value.lower()
                              for value in command))
 

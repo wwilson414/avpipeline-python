@@ -26,9 +26,9 @@ downstream testing when production encoder and Packager components are unavailab
 
 1. Every enabled channel must explicitly set `transcode_mode` to `transcode` or `passthrough`.
    Missing or invalid values are configuration errors and prevent channel workers from launching.
-   In `passthrough`, ignore `video_encoder` and `audio_encoder` and send the original source
-   directly to Shaka without launching FFmpeg. In `transcode`, an absent `video_encoder` key
-   defaults to `avc` (`libx264`) and an absent `audio_encoder` key defaults to `aac`. For either
+   In `passthrough`, ignore `video.encoder` and `audio.encoder` and send the original source
+   directly to Shaka without launching FFmpeg. In `transcode`, an absent `video.encoder` key
+   defaults to `avc` (`libx264`) and an absent `audio.encoder` key defaults to `aac`. For either
    encoder, explicit JSON `null`, empty or whitespace-only values, the string `none`
    (case-insensitive), or `copy` are invalid transcode settings and prevent channel workers from
    launching; they must not silently select stream copy. Transcode encoder names are restricted to
@@ -45,9 +45,10 @@ downstream testing when production encoder and Packager components are unavailab
    discovered audio and video streams in one pipeline using the configured encoders or the
    `avc`/`aac` defaults for omitted settings. The FFmpeg worker outputs one interleaved MPEG-TS
    stream over local UDP unicast to Shaka.
-5. Use the Shaka Packager CLI at version 3.9.3 with the project
-   `--hls_discontinuity_signal_file` patch. Before starting transcode workers, verify the executable
-   version and required flag; missing or mismatched support is an explicit startup error. Shaka must
+5. Use the Shaka Packager CLI at version 3.9.3 with the project patch for HLS program-date-time
+   retention. Verify the executable version at startup; a missing or mismatched version is an
+   explicit startup error. The manager does not check for the patch or use its signal-file option.
+   Shaka must
    produce live HLS and DASH manifests and CMAF media from either the original source (passthrough
    mode) or FFmpeg's local UDP output (encoding mode).
 6. Shaka is the sole owner of HLS/DASH segments and manifests. Do not split video and audio into
@@ -70,7 +71,7 @@ downstream testing when production encoder and Packager components are unavailab
    independent audio/video offsets. Let the shared FFmpeg process preserve the source A/V
    relationship while correcting a source timestamp discontinuity. Use video `-fps_mode passthrough`
    so output frame-rate synchronization does not drop decoded frames to force a constant frame rate.
-5. An optional `debug_ffmpeg_timestamps` channel setting enables FFmpeg `-progress` summaries
+5. An optional `video.debug_ffmpeg_timestamps` setting enables FFmpeg `-progress` summaries
    every ten seconds, including encoded video frame count and output time. Preserve the first
    non-monotonic DTS warning and summarize repeats; do not enable per-packet `-debug_ts` tracing for
    routine recovery diagnosis.
@@ -79,7 +80,7 @@ downstream testing when production encoder and Packager components are unavailab
 
 1. Shaka Packager 3.9.3 remains the sole writer of the simulator's public HLS playlists and owner
    of segment retention. The Python command passes `--add_program_date_time`, defaults
-   `preserved_segments_outside_live_window` to `10`, and sets `--minimum_update_period` equal to
+   `packager.preserved_segments_outside_live_window` to `10`, and sets `--minimum_update_period` equal to
    `--segment_duration`.
 2. Shaka must emit PDT before the first retained segment in each current playlist and after each
    discontinuity, including after sliding-window rotation. Generated PDT entries must not be stored
@@ -114,7 +115,7 @@ downstream testing when production encoder and Packager components are unavailab
 
 1. Before starting media workers, the manager must use the TSDuck Python API to discover the
    MPEG-TS program and elementary-stream topology from PAT/PMT.
-2. Each channel must use one shared MPEG-TS `source` URL. The supported source topology is one
+2. Each channel must use one shared MPEG-TS `input.source` URL. The supported source topology is one
    program with one video elementary stream and zero or more audio elementary streams. The topology
    snapshot must retain stream order, type, PID, codec information, and descriptors needed for
    manifest metadata.
@@ -126,7 +127,7 @@ downstream testing when production encoder and Packager components are unavailab
 5. Every discovered audio elementary stream remains eligible for packaging regardless of whether
    it has descriptor `0xFD`. Associate each `0xFD` descriptor with its elementary stream by PID,
    decode its value as ASCII, and use that value as the audio manifest label when valid.
-6. `discard_first_audio` is a boolean channel option defaulting to `false`. When `true`, omit only
+6. `audio.discard_first_audio` is a boolean channel option defaulting to `false`. When `true`, omit only
    the first audio elementary stream in PMT/source order before FFmpeg mapping or Shaka packaging,
    in both transcode and passthrough modes. Do not renumber the remaining audio tracks: fallback
    labels retain their one-based source ordinals (`audio-2`, `audio-3`, ...), and valid `0xFD`
@@ -158,28 +159,27 @@ downstream testing when production encoder and Packager components are unavailab
    when present, then restart workers in the selected mode and required startup order.
 6. After a replacement Shaka worker starts, remove all media and init files belonging to retired
    generations. Preserve the active generation, current manifests, and its configured
-   `preserved_segments_outside_live_window` behavior; stop/restart cleanup removes generated files
+   `packager.preserved_segments_outside_live_window` behavior; stop/restart cleanup removes generated files
    from every generation.
 7. On requested shutdown, stop FFmpeg before Shaka when FFmpeg is present, wait for child exit, and
    reap all children. Escalate from graceful termination to forced termination after a bounded
    timeout.
 8. Preserve explicit process ownership and prevent orphaned workers in either mode.
-9. After a confirmed FFmpeg timestamp epoch reset, keep Shaka running, restart only FFmpeg, and
-   signal Shaka's HLS notifier to insert `#EXT-X-DISCONTINUITY` before the next segment in each
-   active media playlist. Keep the existing playlist and media-sequence state.
+9. After a confirmed FFmpeg timestamp epoch reset, keep Shaka running and restart only FFmpeg
+   with an MPEG-TS discontinuity indicator. The manager does not signal Shaka's HLS notifier;
+   it does not guarantee an `#EXT-X-DISCONTINUITY` tag in the active media playlists.
 
 ### Input Interruption and Runtime Exceptions
 
 1. Temporary UDP packet absence alone must not terminate the manager or force an FFmpeg/Shaka worker
    restart. If FFmpeg reports an input timestamp discontinuity or non-monotonic output DTS, keep
-   Shaka and TSDuck running; restart FFmpeg with an MPEG-TS discontinuity indicator and signal
-   Shaka's HLS notifier to mark the next audio/video segments.
+   Shaka and TSDuck running; restart FFmpeg with an MPEG-TS discontinuity indicator.
 2. The manager must avoid a tight worker restart loop. Stale Shaka output during confirmed input
    absence is not, by itself, evidence that the Packager process has failed.
 3. If the TSDuck monitor reports a transient unavailable condition after workers are active, preserve
    FFmpeg and Shaka and reattach the monitor using the last known topology. When input returns,
    rediscover topology with TSDuck. If unchanged, retain workers unless FFmpeg reports a timestamp
-   discontinuity, in which case restart only FFmpeg and signal the active Shaka notifier; if changed,
+   discontinuity, in which case restart only FFmpeg; if changed,
    rebuild workers according to the topology-change policy. Recovery must not require a manual
    manager restart.
 4. Network and child-process failures must be logged, cleaned up, and retried according to the

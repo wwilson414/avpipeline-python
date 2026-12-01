@@ -1,4 +1,5 @@
 import unittest
+from urllib.parse import parse_qsl, urlsplit
 
 from shaka_command import build_shaka_command
 from ts_topology import ElementaryStream, Topology, select_audio_streams
@@ -21,16 +22,13 @@ def _descriptors(command):
 
 
 class ShakaCommandTests(unittest.TestCase):
-    def test_includes_discontinuity_signal_file_when_configured(self):
-        signal_file = "/run/avpipeline/workers/channel-1_hls_discontinuity.signal"
-        command = build_shaka_command(
-            {"id": "channel-1", "transcode_mode": "transcode"},
-            _topology(), 12000, "/streams/channel-1",
-            discontinuity_signal_file=signal_file)
+    def test_worker_rejects_unnormalized_grouped_config(self):
+        with self.assertRaisesRegex(ValueError, "must be normalized"):
+            build_shaka_command(
+                {"id": "test", "transcode_mode": "transcode",
+                 "packager": {"segment_duration": 6}},
+                _topology(), 12000, "/streams/test")
 
-        self.assertEqual(
-            command[command.index("--hls_discontinuity_signal_file") + 1],
-            signal_file)
     def test_hls_and_dash_map_video_and_every_audio_with_explicit_metadata(self):
         topology = _topology((
             _stream(258, "audio", "English Main", "en"),
@@ -65,6 +63,7 @@ class ShakaCommandTests(unittest.TestCase):
         self.assertIn("language=fr", descriptors[2])
         self.assertIn("playlist_name=channel-1_audio-1.m3u8", descriptors[1])
         self.assertIn("--add_program_date_time", command)
+        self.assertIn("--hls_pdt_use_ingest_time", command)
         self.assertEqual(command[command.index("--hls_playlist_type") + 1], "LIVE")
         self.assertEqual(command[command.index("--segment_duration") + 1], "2")
         self.assertEqual(
@@ -267,22 +266,25 @@ class ShakaCommandTests(unittest.TestCase):
         command = build_shaka_command(
             {"id": "direct", "transcode_mode": "passthrough"},
             topology, 12003, "/streams/direct",
-            "udp://@239.1.1.1:5000?mode=listen&localaddr=192.0.2.9",
+            "udp://@239.1.1.1:5000?buffer_size=65536&localaddr=192.0.2.9",
             "192.0.2.25")
 
         descriptors = _descriptors(command)
-        self.assertIn(
-            "in=udp://239.1.1.1:5000?mode=listen&reuse=1,stream=1",
-            descriptors[0])
-        self.assertIn(
-            "in=udp://239.1.1.1:5000?mode=listen&reuse=1,stream=0",
-            descriptors[1])
+        self.assertEqual(len(descriptors), 2)
+        for descriptor, stream_index in zip(descriptors, (1, 0)):
+            source = urlsplit(descriptor.split(",", 1)[0].removeprefix("in="))
+            self.assertEqual((source.scheme, source.netloc),
+                             ("udp", "239.1.1.1:5000"))
+            self.assertCountEqual(parse_qsl(source.query), [
+                ("buffer_size", "65536"),
+                ("reuse", "1"),
+                ("interface", "192.0.2.25"),
+            ])
+            self.assertIn(f",stream={stream_index},", descriptor)
         self.assertIn("hls_name=English Main", descriptors[1])
         self.assertIn("language=en", descriptors[1])
         self.assertNotIn("127.0.0.1", " ".join(descriptors))
-        interface_index = command.index("--udp_interface_address")
-        self.assertEqual(command[interface_index + 1], "192.0.2.25")
-        self.assertEqual(command.count("--udp_interface_address"), 1)
+        self.assertNotIn("--udp_interface_address", command)
 
     def test_direct_file_and_unicast_inputs_omit_multicast_interface(self):
         for source in ("file:///tmp/input.ts?localaddr=192.0.2.9",
@@ -298,6 +300,9 @@ class ShakaCommandTests(unittest.TestCase):
                 self.assertTrue(descriptor.startswith(f"in={expected_source},"))
                 self.assertNotIn("localaddr", descriptor)
                 self.assertNotIn("--udp_interface_address", command)
+                self.assertEqual(
+                    "--hls_pdt_use_ingest_time" in command,
+                    source.startswith("udp://"))
 
 
 if __name__ == "__main__":

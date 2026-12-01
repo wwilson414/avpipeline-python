@@ -37,7 +37,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
-from channel_config import resolve_channel_config
+from channel_config import normalize_channel_config, resolve_channel_config
 from ffmpeg_command import (
     FFMPEG_PROGRESS_INTERVAL_SEC, build_ffmpeg_command,
 )
@@ -157,25 +157,6 @@ def check_packager_version():
         raise RuntimeError(
             f"Shaka Packager version mismatch: required 3.9.3, "
             f"found {found!r}")
-
-
-def check_packager_discontinuity_support():
-    executable = shutil.which("packager")
-    if executable is None:
-        raise RuntimeError("Required Shaka Packager executable 'packager' not found in PATH")
-    try:
-        result = subprocess.run(
-            [executable, "--help"], capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(
-            f"Could not inspect Shaka Packager '{executable}' features: {exc}") from exc
-
-    help_output = "\n".join(
-        part for part in (result.stdout, result.stderr) if part)
-    if "--hls_discontinuity_signal_file" not in help_output:
-        raise RuntimeError(
-            "Shaka Packager 3.9.3 lacks runtime HLS discontinuity support; "
-            "build and use the patched Packager executable")
 
 
 def load_config():
@@ -451,12 +432,10 @@ class ChannelSupervisor:
                     continue
 
                 if "timestamp discontinuity" in line.lower():
-                    self.timestamp_discontinuity_detected.set()
                     write_line(line, "WARNING")
                     continue
 
                 if "Non-monotonic DTS" in line:
-                    self.timestamp_discontinuity_detected.set()
                     latest_dts_warning = line
                     if not dts_warning_seen:
                         dts_warning_seen = True
@@ -493,17 +472,6 @@ class ChannelSupervisor:
             log_thread.join()
             state["log_thread"] = None
 
-    def _shaka_discontinuity_signal_file(self):
-        command = self.commands["shaka"]
-        try:
-            index = command.index("--hls_discontinuity_signal_file")
-        except ValueError as error:
-            raise RuntimeError(
-                "Shaka command has no HLS discontinuity signal file") from error
-        if index + 1 >= len(command):
-            raise RuntimeError("Shaka discontinuity signal file path is missing")
-        return command[index + 1]
-
     @staticmethod
     def _ffmpeg_discontinuity_command(command):
         command = list(command)
@@ -529,33 +497,16 @@ class ChannelSupervisor:
                 "-mpegts_flags", "+initial_discontinuity"]
         return command
 
-    def _signal_shaka_discontinuity(self):
-        signal_file = self._shaka_discontinuity_signal_file()
-        directory = os.path.dirname(signal_file)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        temporary_file = f"{signal_file}.{uuid4().hex}.tmp"
-        try:
-            with open(temporary_file, "w", encoding="ascii") as signal:
-                signal.write(f"{uuid4().hex}\n")
-            os.replace(temporary_file, signal_file)
-        finally:
-            try:
-                os.remove(temporary_file)
-            except FileNotFoundError:
-                pass
-
     def _restart_ffmpeg_for_timestamp_discontinuity(self, now):
         state = self.workers.get("ffmpeg")
         if state is None:
             return
         self.transition(
             "ffmpeg",
-            "timestamp discontinuity; signaling Shaka and restarting FFmpeg only")
+            "timestamp discontinuity; restarting FFmpeg only")
         if state["proc"] is not None:
             self.stop("ffmpeg")
         self.timestamp_discontinuity_detected.clear()
-        self._signal_shaka_discontinuity()
         command = self._ffmpeg_discontinuity_command(
             self.commands["ffmpeg"])
         self.start("ffmpeg", now, command)
@@ -635,18 +586,6 @@ class ChannelSupervisor:
             except Exception:
                 logger.exception("Channel [%s] failed cleaning up %s worker",
                                  self.channel_id, name)
-        if ("ffmpeg" in self.worker_roles
-                and "--hls_discontinuity_signal_file"
-                in self.commands.get("shaka", [])):
-            try:
-                os.remove(self._shaka_discontinuity_signal_file())
-            except FileNotFoundError:
-                pass
-            except OSError:
-                logger.exception(
-                    "Channel [%s] failed removing Shaka discontinuity signal file",
-                    self.channel_id)
-
 
 class InputRecovery:
     """Keep the manager resident while input is absent and rebuild on return."""
@@ -1061,44 +1000,25 @@ def run_manager_loop(main_id):
     config = load_config()
     base_dir = config.get("baseDir", "/home/www/html/hls_stream")
     channels = config.get("multiviewChannels", [])
-    channel_config = next((ch for ch in channels if ch.get("id") == main_id), None)
-    if not channel_config:
+    raw_channel_config = next((ch for ch in channels if ch.get("id") == main_id), None)
+    if not raw_channel_config:
         logger.error("Channel [%s] fault: not found in configuration", main_id)
         return
+    channel_index = channels.index(raw_channel_config)
     try:
+        channel_config = normalize_channel_config(raw_channel_config)
         resolved_config = resolve_channel_config(channel_config)
     except ValueError as error:
         logger.error("Channel [%s] configuration error: %s", main_id, error)
         raise SystemExit(1) from error
     transcode_mode = resolved_config["transcode_mode"]
-    if transcode_mode == "transcode":
-        try:
-            check_packager_discontinuity_support()
-        except RuntimeError as error:
-            logger.error("Channel [%s] Shaka feature check failed: %s",
-                         main_id, error)
-            return
     discard_first_audio = channel_config.get("discard_first_audio", False)
-    if not isinstance(discard_first_audio, bool):
-        logger.error(
-            "Channel [%s] configuration error: "
-            "discard_first_audio must be a boolean", main_id)
-        return
     channel_config["transcode_mode"] = transcode_mode
     if transcode_mode == "transcode":
-        try:
-            check_packager_discontinuity_support()
-        except RuntimeError as error:
-            logger.error("Channel [%s] Shaka feature check failed: %s",
-                         main_id, error)
-            return
         channel_config["video_encoder"] = resolved_config["video_encoder"]
         channel_config["audio_encoder"] = resolved_config["audio_encoder"]
 
     source_url = channel_config.get("source")
-    if not isinstance(source_url, str) or not source_url.strip():
-        logger.error("Channel [%s] fault: requires one non-empty source URL", main_id)
-        return
     try:
         inputs = source_input(
             source_url, config.get("localMulticastAddr"),
@@ -1109,8 +1029,7 @@ def run_manager_loop(main_id):
     plugin, input_args = inputs["topology"]
     out_dir = os.path.join(base_dir, main_id)
     ensure_dir(out_dir)
-    channel_index = channels.index(channel_config)
-    udp_port = int(channel_config.get("packagerUdpPort", 12000 + channel_index))
+    udp_port = channel_config.get("packagerUdpPort", 12000 + channel_index)
 
     def build_commands(topology):
         audio_selection = select_audio_streams(topology, discard_first_audio)
@@ -1118,12 +1037,7 @@ def run_manager_loop(main_id):
             "shaka": build_shaka_command(
                 channel_config, topology, udp_port, out_dir,
                 inputs["source"], config.get("localMulticastAddr"),
-                uuid4().hex[:12], audio_selection=audio_selection,
-                discontinuity_signal_file=(
-                    os.path.join(
-                        WORKER_PID_DIR,
-                        f"{main_id}_hls_discontinuity.signal")
-                    if transcode_mode == "transcode" else None)),
+                uuid4().hex[:12], audio_selection=audio_selection),
         }
         if transcode_mode == "transcode":
             commands["ffmpeg"] = build_ffmpeg_command(
@@ -1169,7 +1083,7 @@ def start_tasks():
     channels = config.get("multiviewChannels", [])
     for channel in channels:
         try:
-            resolve_channel_config(channel)
+            normalize_channel_config(channel)
         except ValueError as error:
             main_id = channel.get("id") if isinstance(channel, dict) else "<unknown>"
             logger.error("Channel [%s] configuration error: %s", main_id, error)

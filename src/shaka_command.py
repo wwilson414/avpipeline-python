@@ -27,25 +27,29 @@ def _direct_source(source, interface_address):
               and parsed.netloc.startswith("@") else parsed.netloc)
     query = [(key, value) for key, value in parse_qsl(
         parsed.query, keep_blank_values=True)
-        if key != "localaddr" and not (parsed.scheme == "udp" and key == "reuse")]
+        if key != "localaddr"
+        and not (parsed.scheme == "udp" and key == "reuse")
+        and not (multicast and key == "interface")]
     if parsed.scheme == "udp":
         query.append(("reuse", "1"))
-    normalized = urlunsplit((
-        parsed.scheme, netloc, parsed.path, urlencode(query), parsed.fragment))
-    if not multicast:
-        return normalized, None
-    try:
-        interface_address = str(ipaddress.IPv4Address(interface_address))
-    except (ipaddress.AddressValueError, TypeError):
-        raise ValueError(
-            "a valid IPv4 interface address is required for direct multicast input")
-    return normalized, interface_address
+
+    if multicast:
+        try:
+            addr = str(ipaddress.IPv4Address(interface_address))
+        except (ipaddress.AddressValueError, TypeError) as exc:
+            raise ValueError(
+                "a valid IPv4 interface address is required for direct multicast input"
+                ) from exc
+        query.append(("interface", addr))
+
+    return urlunsplit((
+        parsed.scheme, netloc, parsed.path, urlencode(query), parsed.fragment
+    ))
 
 
 def build_shaka_command(channel_config, topology, udp_port, output_dir,
                         source_url=None, interface_address=None,
-                        generation_id=None, audio_selection=None,
-                        discontinuity_signal_file=None):
+                        generation_id=None, audio_selection=None):
     """Return Packager argv for the video and retained audio streams."""
     if not isinstance(channel_config, dict):
         raise ValueError("channel configuration must be a mapping")
@@ -62,10 +66,6 @@ def build_shaka_command(channel_config, topology, udp_port, output_dir,
                        and (character.isalnum() or character in "_-")
                        for character in generation_id)):
         raise ValueError("generation id must contain only ASCII letters, digits, '_' or '-'")
-    if discontinuity_signal_file is not None and (
-            not isinstance(discontinuity_signal_file, str)
-            or not discontinuity_signal_file):
-        raise ValueError("discontinuity signal file must be a non-empty path")
     audio_selection = audio_selection or select_audio_streams(topology)
     topology = audio_selection.topology
     resolved_config = resolve_channel_config(channel_config)
@@ -83,7 +83,8 @@ def build_shaka_command(channel_config, topology, udp_port, output_dir,
         source_url = source_url or channel_config.get("source")
         if not isinstance(source_url, str) or not source_url:
             raise ValueError("a direct source URL is required for passthrough")
-        source, multicast_interface = _direct_source(source_url, interface_address)
+
+        source = _direct_source(source_url, interface_address)
         if (topology.video.media_type != "video"
                 or topology.streams.count(topology.video) != 1):
             raise ValueError("topology must contain exactly one video stream")
@@ -99,14 +100,9 @@ def build_shaka_command(channel_config, topology, udp_port, output_dir,
             raise ValueError("topology must contain exactly one video stream")
         stream_indexes = {
             stream.pid: ordinal for ordinal, stream in enumerate(topology.streams)}
-        if multicast_interface:
-            interface_args = ["--udp_interface_address", multicast_interface]
-        else:
-            interface_args = []
     else:
         source = f"udp://127.0.0.1:{udp_port}"
         stream_indexes = None
-        interface_args = []
 
     command = ["packager"]
 
@@ -139,7 +135,9 @@ def build_shaka_command(channel_config, topology, udp_port, output_dir,
         ]
         command.append(",".join(descriptor))
 
-    command.extend(interface_args)
+    if source.startswith("udp://"):
+        command.append("--hls_pdt_use_ingest_time")
+
     command.extend((
         "--segment_duration", str(segment_duration),
         "--minimum_update_period", str(segment_duration),
@@ -150,9 +148,4 @@ def build_shaka_command(channel_config, topology, udp_port, output_dir,
         "--hls_master_playlist_output", f"{output_dir}/{channel_id}.m3u8",
         "--mpd_output", f"{output_dir}/{channel_id}.mpd",
     ))
-    if discontinuity_signal_file is not None:
-        command.extend((
-            "--hls_discontinuity_signal_file", discontinuity_signal_file,
-        ))
-
     return command

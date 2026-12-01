@@ -55,9 +55,12 @@ the package version.
 | Python | Python 3.12 or newer. |
 | TSDuck | System TSDuck Python binding (`tsduck.py`) and `libtsduck`; use the binding and native library from the same package/version as `tsp`. There is no PyPI `tsduck` package. |
 | FFmpeg | `ffmpeg` and `ffprobe` CLI programs available in `PATH`; the project README documents FFmpeg 4.0 or newer. |
-| Shaka Packager | A `packager` CLI, version 3.9.3, built with the HLS discontinuity-signal patch included at [`patches/shaka-v3.9.3-hls-discontinuity.patch`](./patches/shaka-v3.9.3-hls-discontinuity.patch). The manager checks the version and `--hls_discontinuity_signal_file` support before transcode workers start; put the executable on `PATH`. |
+| Shaka Packager | A `packager` CLI, version 3.9.3, built with the current [patch](./patches/shaka-v3.9.3-hls-discontinuity.patch) for receive-time HLS program-date-time and available on `PATH`. UDP channels require its new `--hls_pdt_use_ingest_time` flag. The manager checks the version but does not check for the patch or use its signal-file option. |
 | Network | Access to the configured UDP multicast/unicast input and an IPv4 interface address for multicast. |
 | Writable paths | The service account needs access to `/run/avpipeline`, `/var/log/avpipeline`, and `baseDir`. |
+
+The manager does not use the patch's external discontinuity signal file. For UDP channels,
+ingest-time PDT recovery is detected inside Packager as described below.
 
 Install the system packages using the package manager for your distribution. For example:
 
@@ -78,7 +81,7 @@ export PYTHONPATH="/usr/share/tsduck/python${PYTHONPATH:+:$PYTHONPATH}"
 python3 -c 'import tsduck; print(tsduck.version())'
 ```
 
-The project can clone Shaka Packager from the maintainer's GitHub repository, apply this project's
+The project can clone Shaka Packager from the maintainer's GitHub repository, apply the
 patch, and build the standalone executable:
 
 ```bash
@@ -97,6 +100,11 @@ To patch an existing checkout without building:
 ```bash
 scripts/apply-shaka-packager-patch.sh /path/to/shaka-packager
 ```
+
+Use a clean v3.9.3 checkout when upgrading from an earlier revision of this patch;
+the helper recognizes an identical patch, but does not upgrade a partially patched tree.
+Build and install the updated executable **before restarting the manager**: a binary built
+with the older patch does not recognize `--hls_pdt_use_ingest_time`.
 
 Put the resulting `packager` executable on `PATH`. Check the runtime tools before starting:
 
@@ -127,15 +135,15 @@ Channel settings:
 | --- | --- |
 | `id` | Channel identifier; used for the manager name and output directory. |
 | `enabled` | Whether `start` launches the channel. Defaults to `true`. |
-| `source` | One MPEG-TS input URL, such as `udp://@239.10.0.1:5000`, or a local file path/`file://` URL. The supported elementary-stream topology is one program with one video and zero or more audio streams. |
 | `transcode_mode` | Required for every enabled channel: `transcode` or `passthrough`. Missing or invalid values stop startup before channel workers launch. |
-| `discard_first_audio` | Optional boolean, default `false`. When `true`, excludes only the first audio stream in source order in either mode. Remaining audio labels retain their original one-based source ordinals, not renumbered after filtering; valid private descriptor `0xFD` labels override the defaults. |
-| `video_encoder`, `audio_encoder` | In transcode mode, omitted keys default to `avc` (`libx264`) and `aac`. Video accepts `avc`, `h264`, `h.264`, `libx264`, or `libx265`; audio accepts `aac`, `libfdk_aac`, or `opus`. Names are matched case-insensitively after trimming whitespace and map to their corresponding FFmpeg encoders. Explicit `null`, empty/whitespace, `none`, `copy`, or any other name is invalid and fails configuration before any manager or worker starts. Passthrough ignores both fields. |
-| `segment_duration`, `live_window_size` | Positive integers controlling Shaka segment duration and live-window depth. Defaults are 4 seconds and 15 segments. |
-| `preserved_segments_outside_live_window` | Positive segment-retention count; defaults to `live_window_size`. |
-| `video_average_bitrate`, `video_gop_size`, `video_keyint_min` | Video rate-control and keyframe settings when video encoding is enabled. Defaults are 8,500,000, 60, and the GOP size. |
-| `debug_ffmpeg_timestamps` | Optional boolean, default `false`. In transcode mode, emits one FFmpeg progress summary every 10 seconds, including encoded video frame count and output time. Repeated non-monotonic DTS warnings are summarized while the first warning and FFmpeg errors remain visible. |
-| `packagerUdpPort` | Optional local UDP port for the transcode FFmpeg-to-Shaka connection. Defaults to `12000` plus the channel's array index. |
+| `input.source` | Required MPEG-TS input URL, such as `udp://@239.10.0.1:5000`, or a local file path/`file://` URL. The supported topology is one program with one video and zero or more audio streams. |
+| `audio.discard_first_audio` | Optional boolean, default `false`. When `true`, excludes only the first audio stream in source order in either mode. Remaining audio labels retain their original one-based source ordinals; valid private descriptor `0xFD` labels override the defaults. |
+| `video.encoder`, `audio.encoder` | In transcode mode, omitted keys default to `avc` (`libx264`) and `aac`. Video accepts `avc`, `h264`, `h.264`, `libx264`, or `libx265`; audio accepts `aac`, `libfdk_aac`, or `opus`. Names are matched case-insensitively after trimming whitespace. Explicit `null`, empty/whitespace, `none`, `copy`, or any other name is invalid. Passthrough ignores both fields. |
+| `packager.segment_duration`, `packager.live_window_size` | Positive integers controlling Shaka segment duration and live-window depth. Defaults are 4 seconds and 15 segments. |
+| `packager.preserved_segments_outside_live_window` | Positive segment-retention count; defaults to 10. |
+| `video.average_bitrate`, `video.gop_size`, `video.keyint_min` | Video rate-control and keyframe settings in transcode mode. Defaults are 8,500,000 bits/s, 60, and the GOP size. |
+| `video.debug_ffmpeg_timestamps` | Optional boolean, default `false`. In transcode mode, emits one FFmpeg progress summary every 10 seconds, including encoded video frame count and output time. Repeated non-monotonic DTS warnings are summarized while the first warning and FFmpeg errors remain visible. |
+| `packager.udp_port` | Optional local UDP port for the transcode FFmpeg-to-Shaka connection. Defaults to `12000` plus the channel's array index. |
 
 Example `mvc.json`:
 
@@ -148,30 +156,61 @@ Example `mvc.json`:
       "id": "mv-101",
       "enabled": true,
       "transcode_mode": "transcode",
-      "discard_first_audio": false,
-      "video_encoder": "H.264",
-      "audio_encoder": "AAC",
-      "source": "udp://@239.10.0.1:5000",
-      "segment_duration": 4,
-      "live_window_size": 15,
-      "video_average_bitrate": 8500000,
-      "video_gop_size": 60,
-      "video_keyint_min": 60
+      "input": {
+        "source": "udp://@239.10.0.1:5000"
+      },
+      "video": {
+        "encoder": "H.264",
+        "average_bitrate": 8500000,
+        "gop_size": 60,
+        "keyint_min": 60
+      },
+      "audio": {
+        "encoder": "AAC",
+        "discard_first_audio": false
+      },
+      "packager": {
+        "segment_duration": 4,
+        "live_window_size": 15
+      }
     }
   ]
 }
 ```
 
-Every enabled channel must set `transcode_mode`; missing or invalid modes prevent channel workers
-from launching. In passthrough mode, both encoder fields are ignored, the original MPEG-TS source
-goes directly to Shaka, and FFmpeg is not launched. In transcode mode, only absent encoder keys
-receive the `avc` (`libx264`) and `aac` defaults shown above. Explicit `null`, empty or whitespace-only
-values, `none`, `copy`, and any unsupported encoder name fail configuration before any manager or
-worker starts; they do not select stream copy.
+Each enabled channel requires `transcode_mode` and `input.source`. The `video`, `audio`, and
+`packager` objects may be omitted to use their defaults. Legacy flat channel fields are not
+supported; migrate them to the grouped format before starting the manager. Unknown group options
+and malformed groups are configuration errors.
+
+In passthrough mode, encoder fields are ignored, the original MPEG-TS source goes directly to
+Shaka, and FFmpeg is not launched. In transcode mode, only absent encoder keys receive the
+`avc` (`libx264`) and `aac` defaults shown above. Explicit `null`, empty or whitespace-only values,
+`none`, `copy`, and any unsupported encoder name fail before managers launch; they do not select
+stream copy.
+
+For UDP transcode inputs, the FFmpeg FIFO size is estimated automatically in 188-byte units as
+`ceil(video.average_bitrate * 10 / (188 * 8))`, bounded to `65536`–`1048576` units (about
+11.75–188 MiB). A warning is logged when the upper limit is applied. The default 8,500,000 bps
+video bitrate uses `65536` units; 20,000,000 bps uses `132979`.
+
+This is only a heuristic: `video.average_bitrate` is the output video target, not the incoming
+TS bitrate, which also includes audio, null packets, and other transport overhead. The formula
+does not guarantee ten seconds of input buffering; monitor actual input rates and overruns.
+A larger FIFO absorbs temporary processing backlogs, not missing upstream data, and consumes
+capacity per FFmpeg process. With
+`overrun_nonfatal=1`, FFmpeg continues after an overrun but may lose packets; monitor both
+FFmpeg warnings and operating-system UDP drops.
+
+The FFmpeg input URL defaults to `pkt_size=1316` and `overrun_nonfatal=1` unless the UDP source
+URL already supplies those options. A source URL's explicit `fifo_size` is retained instead of the
+estimate. Repeated or empty `fifo_size` values and UDP URL fragments are rejected. File inputs
+are passed to FFmpeg without UDP options. The previous `ffmpeg_udp_fifo_size` channel setting is
+no longer supported; remove it from any transcode channel configuration.
 
 In both HLS and DASH, audio labels default to `audio-N`: HLS uses this as the audio `name`, and DASH
 uses it as the `label`. `N` is the original one-based audio source ordinal and is not renumbered when
-`discard_first_audio` filters an earlier stream. A valid ASCII value in private ES descriptor tag
+`audio.discard_first_audio` filters an earlier stream. A valid ASCII value in private ES descriptor tag
 `0xFD` overrides both labels.
 
 ## Usage
@@ -209,6 +248,53 @@ The manager stores PID files and worker PID files under `/run/avpipeline`, and l
 `/var/log/avpipeline`. The manager log is `avpipeline.log`; channel and worker logs are written
 under the same log directory. Ensure the account running the manager can create and update these
 paths and the configured output directory.
+
+FFmpeg timestamp-discontinuity messages and the first non-monotonic DTS warning are logged at
+warning level; repeated DTS warnings are summarized. These messages do not restart workers.
+
+### HLS Program Date Time
+
+For UDP input, the command builder enables the patch's opt-in receive-time PDT mode.
+It requires LIVE HLS with PDT enabled, SAP-aligned segmented MP4 output, one shared UDP
+input, and exactly one selected video stream with optional audio. Low-latency DASH,
+trick-play, and I-frame-only playlists are not supported in this mode. Non-UDP
+passthrough retains the legacy clock behavior.
+
+The initial video keyframe anchors a shared audio/video mapping to Packager's sample
+reception time, not source capture time or segment-file completion time. A receive
+pause exceeding `max(1 second, packager.segment_duration)` triggers recovery when the pause
+minus media timestamp progress also exceeds that threshold. Detection uses a monotonic
+clock, so a UTC clock adjustment alone does not trigger recovery. Accumulated video
+receive-time versus media-time drift is checked against the same threshold, so repeated
+short interruptions also trigger recovery instead of accumulating unbounded PDT lag.
+
+Recovery waits for a video keyframe and discards preceding samples, including audio
+older than that common boundary. It closes the old partial segments and starts a new
+PDT mapping with HLS discontinuity tags. Each segment retains its original PDT internally;
+the playlist emits PDT for the first retained segment and after discontinuities, not
+before every segment. Sliding the window does not re-date old segments.
+
+Recovery epochs have shared sequence numbers. A temporarily missing audio track retains
+the correct discontinuity number even if it skips an entire epoch or starts late.
+Audio ahead of video is held until video establishes the boundary; this queue is bounded
+to 10,000 samples and exceeding it is an explicit error, not unbounded buffering.
+
+This corrects outage-related HLS clock drift; ordinary ingest/encoding/segment latency
+remains. Backward DTS on any selected track now fails explicitly instead of silently
+discarding samples until timestamps catch up. Restart Packager with a new output
+generation after such a reset; this patch does not rewrite media timestamps, reuse
+old segment URLs, or rebase DASH's `availabilityStartTime`. Normal B-frame PTS
+reordering and parser-unwrapped MPEG-TS timestamp rollover are not treated as DTS resets.
+
+The optional `--hls_discontinuity_signal_file` now uses the same coordinated live UDP/MP4
+mode, rather than tagging whichever segment finishes next in each playlist. It enables
+the shared ingest clock even without `--hls_pdt_use_ingest_time`; PDT tags still require
+`--add_program_date_time`. Unlike the earlier patch, non-UDP, non-LIVE, and other unsupported
+output combinations are rejected explicitly.
+Create the signal file before starting Packager and update its first-line non-empty
+token by atomic replacement. A changed token is consumed at the next video keyframe,
+so both audio and video enter the same epoch. Empty tokens do not request recovery;
+an unreadable configured signal file is an explicit error.
 
 ### Log Rotation
 

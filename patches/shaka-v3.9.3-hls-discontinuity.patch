@@ -1,5 +1,5 @@
 diff --git a/include/packager/hls_params.h b/include/packager/hls_params.h
-index 6656ec5..7bc20f4 100644
+index 6656ec519197ad7bc609aed8639a6928ab0c91ed..da100219753a13c875e1fa82c4fa449e0d75af0e 100644
 --- a/include/packager/hls_params.h
 +++ b/include/packager/hls_params.h
 @@ -33,6 +33,8 @@ struct HlsParams {
@@ -11,24 +11,46 @@ index 6656ec5..7bc20f4 100644
    /// The base URL for the Media Playlists and media files listed in the
    /// playlists. This is the prefix for the files.
    std::string base_url;
+@@ -81,6 +83,8 @@ struct HlsParams {
+   /// Add EXT-X-PROGRAM-DATE-TIME tag to the playlist. The date time is derived
+   /// from the current wall clock.
+   bool add_program_date_time = false;
++  /// Anchor live UDP PDT to sample reception, rebasing at recovery keyframes.
++  bool pdt_use_ingest_time = false;
+   /// If true, TARGETDURATION will be calculated locally in MediaPlaylist.
+   bool per_playlist_target_duration = false;
+   /// CEA-608 / CEA-708 captions.
 diff --git a/packager/app/hls_flags.cc b/packager/app/hls_flags.cc
-index b8d9b57..c99e525 100644
+index b8d9b57cda5fb3e9c97ec6dc44e21f9fa31220aa..1fd5d9a50188df8a54233767f7d42bd3c45f434a 100644
 --- a/packager/app/hls_flags.cc
 +++ b/packager/app/hls_flags.cc
-@@ -17,6 +17,11 @@ ABSL_FLAG(std::string,
+@@ -17,6 +17,13 @@ ABSL_FLAG(std::string,
            "",
            "Output path for the master playlist for HLS. This flag must be"
            "used to output HLS.");
 +ABSL_FLAG(std::string,
 +          hls_discontinuity_signal_file,
 +          "",
-+          "Optional signal file; a changed non-empty token adds an HLS "
-+          "discontinuity before the next segment in each media playlist.");
++          "Existing signal file; a changed non-empty token requests a shared "
++          "discontinuity at the next video keyframe. Enables the live ingest "
++          "clock and requires the same single-UDP, segmented-MP4 mode as "
++          "--hls_pdt_use_ingest_time. Use atomic replacement when updating.");
  ABSL_FLAG(std::string,
            hls_base_url,
            "",
+@@ -60,3 +67,10 @@ ABSL_FLAG(bool,
+           false,
+           "Add EXT-X-PROGRAM-DATE-TIME tag to the playlist. The date time is "
+           "derived from the current wall clock time.");
++ABSL_FLAG(bool,
++          hls_pdt_use_ingest_time,
++          false,
++          "Anchor LIVE HLS PDT to UDP sample reception. Requires one selected "
++          "video stream, segmented MP4 output and --add_program_date_time. "
++          "After an input pause, discard samples until a video keyframe and "
++          "start a shared audio/video PDT epoch.");
 diff --git a/packager/app/hls_flags.h b/packager/app/hls_flags.h
-index f50e583..336e341 100644
+index f50e5836b7fb69ee7ce9a346cbb1582d996e944b..af133862fb0fe504dbfffc7dc4dc1e8b4deba1a4 100644
 --- a/packager/app/hls_flags.h
 +++ b/packager/app/hls_flags.h
 @@ -14,6 +14,7 @@
@@ -39,8 +61,15 @@ index f50e583..336e341 100644
  ABSL_DECLARE_FLAG(std::string, hls_base_url);
  ABSL_DECLARE_FLAG(std::string, hls_key_uri);
  ABSL_DECLARE_FLAG(std::string, hls_playlist_type);
+@@ -21,5 +22,6 @@ ABSL_DECLARE_FLAG(int32_t, hls_media_sequence_number);
+ ABSL_DECLARE_FLAG(std::optional<double>, hls_start_time_offset);
+ ABSL_DECLARE_FLAG(bool, create_session_keys);
+ ABSL_DECLARE_FLAG(bool, add_program_date_time);
++ABSL_DECLARE_FLAG(bool, hls_pdt_use_ingest_time);
+ 
+ #endif  // PACKAGER_APP_HLS_FLAGS_H_
 diff --git a/packager/app/packager_main.cc b/packager/app/packager_main.cc
-index 727da04..a455a3f 100644
+index 727da04a6cd31dd791a49fa9806bb894341527b6..ae805c2a5b32f016ca54dc833f600d13a34f859c 100644
 --- a/packager/app/packager_main.cc
 +++ b/packager/app/packager_main.cc
 @@ -635,6 +635,8 @@ std::optional<PackagingParams> GetPackagingParams() {
@@ -52,11 +81,104 @@ index 727da04..a455a3f 100644
    hls_params.base_url = absl::GetFlag(FLAGS_hls_base_url);
    hls_params.key_uri = absl::GetFlag(FLAGS_hls_key_uri);
    hls_params.time_shift_buffer_depth =
+@@ -648,6 +650,7 @@ std::optional<PackagingParams> GetPackagingParams() {
+   hls_params.start_time_offset = absl::GetFlag(FLAGS_hls_start_time_offset);
+   hls_params.create_session_keys = absl::GetFlag(FLAGS_create_session_keys);
+   hls_params.add_program_date_time = absl::GetFlag(FLAGS_add_program_date_time);
++  hls_params.pdt_use_ingest_time = absl::GetFlag(FLAGS_hls_pdt_use_ingest_time);
+   hls_params.per_playlist_target_duration =
+       absl::GetFlag(FLAGS_per_playlist_target_duration);
+ 
+diff --git a/packager/hls/base/hls_notifier.h b/packager/hls/base/hls_notifier.h
+index 8b04483fda1a926df69d93349eb9dd8c90b0ea55..22a5faea0db8c47ea550f3139eb4a44f26ac3530 100644
+--- a/packager/hls/base/hls_notifier.h
++++ b/packager/hls/base/hls_notifier.h
+@@ -11,6 +11,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include <absl/time/time.h>
++
+ #include <packager/hls_params.h>
+ #include <packager/mpd/base/media_info.pb.h>
+ 
+@@ -51,6 +53,10 @@ class HlsNotifier {
+   virtual bool NotifySampleDuration(uint32_t stream_id,
+                                     int32_t sample_duration) = 0;
+ 
++  virtual bool NotifyProgramDateTime(uint32_t stream_id,
++                                     absl::Time program_time,
++                                     uint64_t sequence) = 0;
++
+   /// @param stream_id is the value set by NotifyNewStream().
+   /// @param segment_name is the name of the new segment.
+   /// @param start_time is the start time of the segment in timescale units
 diff --git a/packager/hls/base/media_playlist.cc b/packager/hls/base/media_playlist.cc
-index 3e0afc8..e4b6a89 100644
+index 3e0afc8e3bab99a5b2089de24714fe6623492a37..fbab6e517c8036da977cccf046d7b07465424280 100644
 --- a/packager/hls/base/media_playlist.cc
 +++ b/packager/hls/base/media_playlist.cc
-@@ -378,6 +378,13 @@ void MediaPlaylist::SetStreamTypeForTesting(
+@@ -120,7 +120,7 @@ std::string CreatePlaylistHeader(
+     HlsPlaylistType type,
+     MediaPlaylist::MediaPlaylistStreamType stream_type,
+     uint32_t media_sequence_number,
+-    int discontinuity_sequence_number,
++    uint64_t discontinuity_sequence_number,
+     std::optional<double> start_time_offset) {
+   const std::string version = GetPackagerVersion();
+   std::string version_line;
+@@ -151,7 +151,7 @@ std::string CreatePlaylistHeader(
+                               media_sequence_number);
+       }
+       if (discontinuity_sequence_number > 0) {
+-        absl::StrAppendFormat(&header, "#EXT-X-DISCONTINUITY-SEQUENCE:%d\n",
++        absl::StrAppendFormat(&header, "#EXT-X-DISCONTINUITY-SEQUENCE:%u\n",
+                               discontinuity_sequence_number);
+       }
+       break;
+@@ -194,11 +194,13 @@ class SegmentInfoEntry : public HlsEntry {
+                    bool use_byte_range,
+                    uint64_t start_byte_offset,
+                    uint64_t segment_file_size,
+-                   uint64_t previous_segment_end_offset);
++                   uint64_t previous_segment_end_offset,
++                   absl::Time program_time = absl::InfinitePast());
+ 
+   std::string ToString() override;
+   int64_t start_time() const { return start_time_; }
+   double duration_seconds() const { return duration_seconds_; }
++  absl::Time program_date_time() const { return program_date_time_; }
+   void set_duration_seconds(double duration_seconds) {
+     duration_seconds_ = duration_seconds;
+   }
+@@ -214,6 +216,7 @@ class SegmentInfoEntry : public HlsEntry {
+   const uint64_t start_byte_offset_;
+   const uint64_t segment_file_size_;
+   const uint64_t previous_segment_end_offset_;
++  const absl::Time program_date_time_;
+ };
+ 
+ SegmentInfoEntry::SegmentInfoEntry(const std::string& file_name,
+@@ -222,7 +225,8 @@ SegmentInfoEntry::SegmentInfoEntry(const std::string& file_name,
+                                    bool use_byte_range,
+                                    uint64_t start_byte_offset,
+                                    uint64_t segment_file_size,
+-                                   uint64_t previous_segment_end_offset)
++                                   uint64_t previous_segment_end_offset,
++                                   absl::Time program_time)
+     : HlsEntry(HlsEntry::EntryType::kExtInf),
+       file_name_(file_name),
+       start_time_(start_time),
+@@ -230,7 +234,8 @@ SegmentInfoEntry::SegmentInfoEntry(const std::string& file_name,
+       use_byte_range_(use_byte_range),
+       start_byte_offset_(start_byte_offset),
+       segment_file_size_(segment_file_size),
+-      previous_segment_end_offset_(previous_segment_end_offset) {}
++      previous_segment_end_offset_(previous_segment_end_offset),
++      program_date_time_(program_time) {}
+ 
+ std::string SegmentInfoEntry::ToString() {
+   std::string result = absl::StrFormat("#EXTINF:%.3f,", duration_seconds_);
+@@ -378,6 +383,13 @@ void MediaPlaylist::SetStreamTypeForTesting(
    stream_type_ = stream_type;
  }
  
@@ -70,7 +192,64 @@ index 3e0afc8..e4b6a89 100644
  void MediaPlaylist::SetCodecForTesting(const std::string& codec) {
    codec_ = codec;
  }
-@@ -540,8 +547,35 @@ bool MediaPlaylist::WriteToFile(const std::filesystem::path& file_path,
+@@ -459,6 +471,8 @@ void MediaPlaylist::AddSegment(const std::string& file_name,
+                                int64_t duration,
+                                uint64_t start_byte_offset,
+                                uint64_t size) {
++  const absl::Time program_time = next_program_date_time_;
++  next_program_date_time_ = absl::InfinitePast();
+   if (stream_type_ == MediaPlaylistStreamType::kVideoIFramesOnly) {
+     if (key_frames_.empty())
+       return;
+@@ -471,21 +485,43 @@ void MediaPlaylist::AddSegment(const std::string& file_name,
+       const int64_t next_timestamp = std::next(iter) == key_frames_.end()
+                                          ? (start_time + duration)
+                                          : std::next(iter)->timestamp;
+-      AddSegmentInfoEntry(file_name, iter->timestamp,
+-                          next_timestamp - iter->timestamp,
+-                          iter->start_byte_offset, iter->size);
++      AddSegmentInfoEntry(
++          file_name, iter->timestamp, next_timestamp - iter->timestamp,
++          iter->start_byte_offset, iter->size,
++          program_time == absl::InfinitePast() || time_scale_ <= 0
++              ? absl::InfinitePast()
++              : program_time + absl::Seconds(static_cast<double>(
++                                                 iter->timestamp - start_time) /
++                                             time_scale_));
+     }
+     key_frames_.clear();
+     return;
+   }
+   return AddSegmentInfoEntry(file_name, start_time, duration, start_byte_offset,
+-                             size);
++                             size, program_time);
+ }
+ 
+ void MediaPlaylist::SetReferenceTime(const absl::Time& reference_time) {
+   reference_time_ = reference_time;
+ }
+ 
++void MediaPlaylist::SetNextProgramDateTime(absl::Time program_time,
++                                           uint64_t sequence) {
++  if (!last_program_date_time_sequence_) {
++    // A rendition may publish its first segment after other tracks recovered.
++    discontinuity_sequence_number_ += sequence;
++  } else {
++    CHECK_GE(sequence, *last_program_date_time_sequence_);
++    // Do not collapse skipped epochs: every rendition must retain the same CC.
++    for (uint64_t previous = *last_program_date_time_sequence_;
++         previous < sequence; ++previous) {
++      entries_.emplace_back(new DiscontinuityEntry());
++    }
++  }
++  last_program_date_time_sequence_ = sequence;
++  next_program_date_time_ = program_time;
++}
++
+ void MediaPlaylist::AddKeyFrame(int64_t timestamp,
+                                 uint64_t start_byte_offset,
+                                 uint64_t size) {
+@@ -540,8 +576,33 @@ bool MediaPlaylist::WriteToFile(const std::filesystem::path& file_path,
        media_sequence_number_, discontinuity_sequence_number_,
        hls_params_.start_time_offset);
  
@@ -85,16 +264,14 @@ index 3e0afc8..e4b6a89 100644
 +    } else if (entry_type == HlsEntry::EntryType::kExtDiscontinuity) {
 +      discontinuity_before_next_segment = true;
 +    } else if (entry_type == HlsEntry::EntryType::kExtInf) {
++      const auto* segment_info =
++          static_cast<const SegmentInfoEntry*>(entry.get());
 +      if (hls_params_.add_program_date_time &&
-+          reference_time_ != absl::InfinitePast() && time_scale_ > 0 &&
++          segment_info->program_date_time() != absl::InfinitePast() &&
 +          (first_segment || discontinuity_before_next_segment) &&
 +          !explicit_program_date_time) {
-+        const auto* segment_info =
-+            static_cast<const SegmentInfoEntry*>(entry.get());
 +        ProgramDateTimeEntry program_date_time(
-+            reference_time_ +
-+            absl::Seconds(static_cast<double>(segment_info->start_time()) /
-+                          time_scale_));
++            segment_info->program_date_time());
 +        absl::StrAppendFormat(&content, "%s\n",
 +                              program_date_time.ToString().c_str());
 +      }
@@ -107,12 +284,23 @@ index 3e0afc8..e4b6a89 100644
  
    if (playlist_type == HlsPlaylistType::kVod) {
      content += "#EXT-X-ENDLIST\n";
-@@ -695,40 +729,6 @@ void MediaPlaylist::AddSegmentInfoEntry(const std::string& segment_file_name,
+@@ -657,7 +718,8 @@ void MediaPlaylist::AddSegmentInfoEntry(const std::string& segment_file_name,
+                                         int64_t start_time,
+                                         int64_t duration,
+                                         uint64_t start_byte_offset,
+-                                        uint64_t size) {
++                                        uint64_t size,
++                                        absl::Time program_time) {
+   if (time_scale_ == 0) {
+     LOG(WARNING) << "Timescale is not set and the duration for " << duration
+                  << " cannot be calculated. The output will be wrong.";
+@@ -695,43 +757,14 @@ void MediaPlaylist::AddSegmentInfoEntry(const std::string& segment_file_name,
      }
    }
  
 -  if (hls_params_.add_program_date_time &&
--      reference_time_ != absl::InfinitePast()) {
++  if (program_time == absl::InfinitePast() &&
+       reference_time_ != absl::InfinitePast()) {
 -    // See if we need to add a program date time tag. It is added before the
 -    // first segment, and after every discontinuity.
 -    bool is_first_segment = true;
@@ -143,16 +331,22 @@ index 3e0afc8..e4b6a89 100644
 -          absl::Seconds(static_cast<double>(start_time) / time_scale_);
 -      entries_.emplace_back(new ProgramDateTimeEntry(program_time));
 -    }
--  }
++    program_time = reference_time_ +
++                   absl::Seconds(static_cast<double>(start_time) / time_scale_);
+   }
 -
    entries_.emplace_back(new SegmentInfoEntry(
        segment_file_name, start_time, segment_duration_seconds, use_byte_range_,
-       start_byte_offset, size, previous_segment_end_offset_));
+-      start_byte_offset, size, previous_segment_end_offset_));
++      start_byte_offset, size, previous_segment_end_offset_, program_time));
+   previous_segment_end_offset_ = start_byte_offset + size - 1;
+ }
+ 
 diff --git a/packager/hls/base/media_playlist.h b/packager/hls/base/media_playlist.h
-index ee5b3a7..02ada31 100644
+index ee5b3a747a7b496bef9bdf56a1fb323fa6db0dc3..f5e3f4d5cfbb4d0d25285931f6d43dfe1f821b86 100644
 --- a/packager/hls/base/media_playlist.h
 +++ b/packager/hls/base/media_playlist.h
-@@ -145,6 +145,9 @@ class MediaPlaylist {
+@@ -145,9 +145,14 @@ class MediaPlaylist {
                            uint64_t start_byte_offset,
                            uint64_t size);
  
@@ -162,11 +356,44 @@ index ee5b3a7..02ada31 100644
    /// Set the reference time for EXT-X-PROGRAM-DATE-TIME. This is the wall clock
    /// time for when media timestamp is 0.
    virtual void SetReferenceTime(const absl::Time& reference_time);
++  virtual void SetNextProgramDateTime(absl::Time program_time,
++                                      uint64_t sequence = 0);
+ 
+   /// Keyframes must be added in order. It is also called before the containing
+   /// segment being called.
+@@ -275,7 +280,8 @@ class MediaPlaylist {
+                            int64_t start_time,
+                            int64_t duration,
+                            uint64_t start_byte_offset,
+-                           uint64_t size);
++                           uint64_t size,
++                           absl::Time program_time = absl::InfinitePast());
+   // Adjust the duration of the last SegmentInfoEntry to end on
+   // |next_timestamp|.
+   void AdjustLastSegmentInfoEntryDuration(int64_t next_timestamp);
+@@ -304,7 +310,7 @@ class MediaPlaylist {
+   bool forced_subtitle_ = false;
+   uint32_t media_sequence_number_ = 0;
+   bool inserted_discontinuity_tag_ = false;
+-  int discontinuity_sequence_number_ = 0;
++  uint64_t discontinuity_sequence_number_ = 0;
+ 
+   double longest_segment_duration_seconds_ = 0.0;
+   int32_t time_scale_ = 0;
+@@ -329,6 +335,8 @@ class MediaPlaylist {
+ 
+   // This is the wall clock time when media timestamp is 0.
+   absl::Time reference_time_;
++  absl::Time next_program_date_time_ = absl::InfinitePast();
++  std::optional<uint64_t> last_program_date_time_sequence_;
+ 
+   // Used by kVideoIFrameOnly playlists to track the i-frames (key frames).
+   struct KeyFrameInfo {
 diff --git a/packager/hls/base/media_playlist_unittest.cc b/packager/hls/base/media_playlist_unittest.cc
-index b90d729..e49d1f0 100644
+index b90d729d750dd161c196bfc77aea4a31ecac1e74..4662c7b90fa004300d7cbcdc5de18e413a626c65 100644
 --- a/packager/hls/base/media_playlist_unittest.cc
 +++ b/packager/hls/base/media_playlist_unittest.cc
-@@ -1376,5 +1376,74 @@ TEST_F(MediaPlaylistMultiSegmentTest, ProgramDateTimeWithDiscontinuity) {
+@@ -1376,5 +1376,176 @@ TEST_F(MediaPlaylistMultiSegmentTest, ProgramDateTimeWithDiscontinuity) {
    ASSERT_FILE_STREQ(kMemoryFilePath, kExpectedOutput);
  }
  
@@ -213,7 +440,109 @@ index b90d729..e49d1f0 100644
 +  ASSERT_FILE_STREQ(kMemoryFilePath, kExpectedOutput);
 +}
 +
-+TEST_F(MediaPlaylistMultiSegmentTest, ExplicitDiscontinuityPrecedesNextSegment) {
++TEST_F(LiveMediaPlaylistTest, RecoveryPdtPreservesHistoryAcrossWindowSlide) {
++  mutable_hls_params()->add_program_date_time = true;
++  mutable_hls_params()->time_shift_buffer_depth = 4;
++  const absl::Time origin = absl::UnixEpoch() + absl::Hours(14);
++  media_playlist_->SetReferenceTime(origin);
++  ASSERT_TRUE(media_playlist_->SetMediaInfo(valid_video_media_info_));
++  media_playlist_->AddSegment("old1.ts", 0, 2 * kTimeScale, 0, kMBytes);
++  media_playlist_->AddSegment("old2.ts", 2 * kTimeScale, 2 * kTimeScale, 0,
++                              kMBytes);
++  media_playlist_->SetReferenceTime(origin + absl::Seconds(90));
++  media_playlist_->AddDiscontinuity();
++  media_playlist_->AddSegment("new1.ts", 4 * kTimeScale, 2 * kTimeScale, 0,
++                              kMBytes);
++  const char* path = "memory://recovery-pdt.m3u8";
++  std::string first;
++  ASSERT_TRUE(media_playlist_->WriteToFile(path, false, false));
++  ASSERT_TRUE(File::ReadFileToString(path, &first));
++  EXPECT_THAT(first, ::testing::HasSubstr(
++                         "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T14:00:00.000Z"));
++  EXPECT_THAT(first, ::testing::HasSubstr(
++                         "#EXT-X-DISCONTINUITY\n"
++                         "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T14:01:34.000Z"));
++
++  media_playlist_->SetReferenceTime(origin + absl::Seconds(200));
++  ASSERT_TRUE(media_playlist_->WriteToFile(path, false, false));
++  std::string unchanged;
++  ASSERT_TRUE(File::ReadFileToString(path, &unchanged));
++  EXPECT_EQ(first, unchanged);
++
++  media_playlist_->SetReferenceTime(origin + absl::Seconds(90));
++  media_playlist_->AddSegment("new2.ts", 6 * kTimeScale, 2 * kTimeScale, 0,
++                              kMBytes);
++  media_playlist_->AddSegment("new3.ts", 8 * kTimeScale, 2 * kTimeScale, 0,
++                              kMBytes);
++  ASSERT_TRUE(media_playlist_->WriteToFile(path, false, false));
++  std::string slid;
++  ASSERT_TRUE(File::ReadFileToString(path, &slid));
++  EXPECT_THAT(slid, ::testing::HasSubstr("#EXT-X-DISCONTINUITY-SEQUENCE:1"));
++  EXPECT_THAT(slid, ::testing::HasSubstr(
++                        "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T14:01:34.000Z\n"
++                        "#EXTINF:2.000,\nnew1.ts"));
++  EXPECT_THAT(slid, ::testing::Not(::testing::HasSubstr("old")));
++}
++
++TEST_F(LiveMediaPlaylistTest, SharedEpochSurvivesSkippedEpochsAndWindowSlide) {
++  mutable_hls_params()->add_program_date_time = true;
++  mutable_hls_params()->time_shift_buffer_depth = 2;
++  ASSERT_TRUE(media_playlist_->SetMediaInfo(valid_video_media_info_));
++  media_playlist_->SetNextProgramDateTime(absl::UnixEpoch(), 0);
++  media_playlist_->AddSegment("old.m4s", 0, 2 * kTimeScale, 0, kMBytes);
++  media_playlist_->SetNextProgramDateTime(absl::UnixEpoch() + absl::Seconds(20),
++                                          2);
++  media_playlist_->AddSegment("new.m4s", 4 * kTimeScale, 2 * kTimeScale, 0,
++                              kMBytes);
++  const char* path = "memory://shared-epoch.m3u8";
++  std::string output;
++  ASSERT_TRUE(media_playlist_->WriteToFile(path, false, false));
++  ASSERT_TRUE(File::ReadFileToString(path, &output));
++  EXPECT_THAT(output, ::testing::HasSubstr(
++                          "#EXT-X-DISCONTINUITY\n#EXT-X-DISCONTINUITY\n"
++                          "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:20.000Z"));
++
++  media_playlist_->SetNextProgramDateTime(absl::UnixEpoch() + absl::Seconds(22),
++                                          2);
++  media_playlist_->AddSegment("next.m4s", 6 * kTimeScale, 2 * kTimeScale, 0,
++                              kMBytes);
++  ASSERT_TRUE(media_playlist_->WriteToFile(path, false, false));
++  output.clear();
++  ASSERT_TRUE(File::ReadFileToString(path, &output));
++  EXPECT_THAT(output, ::testing::HasSubstr("#EXT-X-DISCONTINUITY-SEQUENCE:2"));
++  EXPECT_THAT(output,
++              ::testing::Not(::testing::HasSubstr("#EXT-X-DISCONTINUITY\n")));
++
++  MediaPlaylist late(*mutable_hls_params(), "late.m3u8", "", "");
++  ASSERT_TRUE(late.SetMediaInfo(valid_video_media_info_));
++  late.SetNextProgramDateTime(absl::UnixEpoch() + absl::Seconds(20), 2);
++  late.AddSegment("late.m4s", 4 * kTimeScale, 2 * kTimeScale, 0, kMBytes);
++  ASSERT_TRUE(late.WriteToFile(path, false, false));
++  output.clear();
++  ASSERT_TRUE(File::ReadFileToString(path, &output));
++  EXPECT_THAT(output, ::testing::HasSubstr("#EXT-X-DISCONTINUITY-SEQUENCE:2"));
++  EXPECT_THAT(output,
++              ::testing::Not(::testing::HasSubstr("#EXT-X-DISCONTINUITY\n")));
++}
++
++TEST_F(LiveMediaPlaylistTest, ExplicitIngestPdtOverridesStartupReference) {
++  mutable_hls_params()->add_program_date_time = true;
++  media_playlist_->SetReferenceTime(absl::UnixEpoch());
++  ASSERT_TRUE(media_playlist_->SetMediaInfo(valid_video_media_info_));
++  media_playlist_->SetNextProgramDateTime(absl::UnixEpoch() + absl::Hours(14));
++  media_playlist_->AddSegment("received.ts", 300 * kTimeScale, 2 * kTimeScale,
++                              0, kMBytes);
++  media_playlist_->SetReferenceTime(absl::UnixEpoch() + absl::Hours(24));
++  const char* path = "memory://ingest-pdt.m3u8";
++  ASSERT_TRUE(media_playlist_->WriteToFile(path, false, false));
++  std::string output;
++  ASSERT_TRUE(File::ReadFileToString(path, &output));
++  EXPECT_THAT(output, ::testing::HasSubstr(
++                          "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T14:00:00.000Z"));
++}
++
++TEST_F(MediaPlaylistMultiSegmentTest,
++       ExplicitDiscontinuityPrecedesNextSegment) {
 +  valid_video_media_info_.set_segment_template_url("file$Number$.m4s");
 +  ASSERT_TRUE(media_playlist_->SetMediaInfo(valid_video_media_info_));
 +  media_playlist_->AddSegment("file1.m4s", 0, kTimeScale, 0, kMBytes);
@@ -242,161 +571,1248 @@ index b90d729..e49d1f0 100644
  }  // namespace hls
  }  // namespace shaka
 diff --git a/packager/hls/base/mock_media_playlist.h b/packager/hls/base/mock_media_playlist.h
-index 6b1ddb9..1b31c0a 100644
+index 6b1ddb936b54509373177886a9bb13e1f6e239d5..0189343c004273d61d740914d8facd6e1981e977 100644
 --- a/packager/hls/base/mock_media_playlist.h
 +++ b/packager/hls/base/mock_media_playlist.h
-@@ -35,6 +35,7 @@ class MockMediaPlaylist : public MediaPlaylist {
+@@ -35,6 +35,8 @@ class MockMediaPlaylist : public MediaPlaylist {
                      int64_t duration,
                      uint64_t start_byte_offset,
                      uint64_t size));
 +  MOCK_METHOD0(AddDiscontinuity, void());
++  MOCK_METHOD2(SetNextProgramDateTime, void(absl::Time, uint64_t));
    MOCK_METHOD3(AddKeyFrame,
                 void(int64_t timestamp,
                      uint64_t start_byte_offset,
 diff --git a/packager/hls/base/simple_hls_notifier.cc b/packager/hls/base/simple_hls_notifier.cc
-index bf42f76..45c5577 100644
+index bf42f7667aaf34292a5e81d2d0a38d54bb8e5cef..4b2d25e3e9112f030ae91acd5e12d0de467a14cc 100644
 --- a/packager/hls/base/simple_hls_notifier.cc
 +++ b/packager/hls/base/simple_hls_notifier.cc
-@@ -10,6 +10,7 @@
- #include <cmath>
- #include <cstdint>
- #include <filesystem>
-+#include <fstream>
- #include <iterator>
- #include <memory>
- #include <optional>
-@@ -299,6 +300,10 @@ SimpleHlsNotifier::SimpleHlsNotifier(const HlsParams& hls_params)
-   const auto master_playlist_path =
-       std::filesystem::u8path(hls_params.master_playlist_output);
-   master_playlist_dir_ = master_playlist_path.parent_path().string();
-+  if (!hls_params.discontinuity_signal_file.empty()) {
-+    std::ifstream signal_file(hls_params.discontinuity_signal_file);
-+    std::getline(signal_file, last_discontinuity_signal_);
+@@ -381,6 +381,30 @@ bool SimpleHlsNotifier::NotifySampleDuration(uint32_t stream_id,
+   return true;
+ }
+ 
++bool SimpleHlsNotifier::NotifyProgramDateTime(uint32_t stream_id,
++                                              absl::Time program_time,
++                                              uint64_t sequence) {
++  absl::MutexLock lock(lock_);
++  auto stream = stream_map_.find(stream_id);
++  if (stream == stream_map_.end() || program_time == absl::InfinitePast() ||
++      program_time == absl::InfiniteFuture()) {
++    LOG(ERROR) << "Invalid stream or program date time for stream "
++               << stream_id;
++    return false;
 +  }
-   const std::string& default_audio_langauge = hls_params.default_language;
-   const std::string& default_text_language =
-       hls_params.default_text_language.empty()
-@@ -393,7 +398,13 @@ bool SimpleHlsNotifier::NotifyNewSegment(uint32_t stream_id,
++  if (stream->second->next_program_date_time) {
++    LOG(ERROR) << "Unconsumed program date time for stream " << stream_id;
++    return false;
++  }
++  if (sequence < stream->second->program_date_time_sequence) {
++    LOG(ERROR) << "Regressing PDT epoch for stream " << stream_id;
++    return false;
++  }
++  stream->second->next_program_date_time = program_time;
++  stream->second->program_date_time_sequence = sequence;
++  return true;
++}
++
+ bool SimpleHlsNotifier::NotifyNewSegment(uint32_t stream_id,
+                                          const std::string& segment_name,
+                                          int64_t start_time,
+@@ -393,7 +417,20 @@ bool SimpleHlsNotifier::NotifyNewSegment(uint32_t stream_id,
      LOG(ERROR) << "Cannot find stream with ID: " << stream_id;
      return false;
    }
 -  auto& media_playlist = stream_iterator->second->media_playlist;
-+  RefreshDiscontinuitySignal();
 +  auto& stream_entry = *stream_iterator->second;
 +  auto& media_playlist = stream_entry.media_playlist;
-+  if (stream_entry.discontinuity_pending) {
-+    media_playlist->AddDiscontinuity();
-+    stream_entry.discontinuity_pending = false;
++  if ((hls_params().pdt_use_ingest_time ||
++       !hls_params().discontinuity_signal_file.empty()) &&
++      !stream_entry.next_program_date_time) {
++    LOG(ERROR) << "Missing ingest program date time for stream " << stream_id;
++    return false;
++  }
++  if (stream_entry.next_program_date_time) {
++    media_playlist->SetNextProgramDateTime(
++        *stream_entry.next_program_date_time,
++        stream_entry.program_date_time_sequence);
++    stream_entry.next_program_date_time.reset();
 +  }
    const std::string& segment_url =
        GenerateSegmentUrl(segment_name, hls_params().base_url,
                           master_playlist_dir_, media_playlist->file_name());
-@@ -436,6 +447,25 @@ bool SimpleHlsNotifier::NotifyNewSegment(uint32_t stream_id,
-   return true;
- }
- 
-+void SimpleHlsNotifier::RefreshDiscontinuitySignal() {
-+  const std::string& signal_file = hls_params().discontinuity_signal_file;
-+  if (signal_file.empty()) {
-+    return;
-+  }
-+
-+  std::ifstream input(signal_file);
-+  std::string signal;
-+  if (!input || !std::getline(input, signal) || signal.empty() ||
-+      signal == last_discontinuity_signal_) {
-+    return;
-+  }
-+
-+  last_discontinuity_signal_ = signal;
-+  for (auto& stream : stream_map_) {
-+    stream.second->discontinuity_pending = true;
-+  }
-+}
-+
- bool SimpleHlsNotifier::NotifyKeyFrame(uint32_t stream_id,
-                                        int64_t timestamp,
-                                        uint64_t start_byte_offset,
 diff --git a/packager/hls/base/simple_hls_notifier.h b/packager/hls/base/simple_hls_notifier.h
-index bc2ae35..ac28431 100644
+index bc2ae356433932c0cbc08d2422b4013253e7db0d..6379167c04ea59c26e195693536a9253cac00a57 100644
 --- a/packager/hls/base/simple_hls_notifier.h
 +++ b/packager/hls/base/simple_hls_notifier.h
-@@ -87,9 +87,13 @@ class SimpleHlsNotifier : public HlsNotifier {
+@@ -11,6 +11,7 @@
+ #include <list>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -55,6 +56,9 @@ class SimpleHlsNotifier : public HlsNotifier {
+                        uint32_t* stream_id) override;
+   bool NotifySampleDuration(uint32_t stream_id,
+                             int32_t sample_duration) override;
++  bool NotifyProgramDateTime(uint32_t stream_id,
++                             absl::Time program_time,
++                             uint64_t sequence) override;
+   bool NotifyNewSegment(uint32_t stream_id,
+                         const std::string& segment_name,
+                         int64_t start_time,
+@@ -87,6 +91,8 @@ class SimpleHlsNotifier : public HlsNotifier {
    struct StreamEntry {
      std::unique_ptr<MediaPlaylist> media_playlist;
      MediaPlaylist::EncryptionMethod encryption_method;
-+    bool discontinuity_pending = false;
++    uint64_t program_date_time_sequence = 0;
++    std::optional<absl::Time> next_program_date_time = std::nullopt;
    };
  
-+  void RefreshDiscontinuitySignal();
-+
    std::string master_playlist_dir_;
-+  std::string last_discontinuity_signal_;
-   int32_t target_duration_ = 0;
-   bool end_stream = false;
- 
 diff --git a/packager/hls/base/simple_hls_notifier_unittest.cc b/packager/hls/base/simple_hls_notifier_unittest.cc
-index 7dbf475..94158bf 100644
+index 7dbf475b56ed56e2854f5c3e67fec3d0960f8cd4..826f137d24d44c753f4d9be94d32262d5c084293 100644
 --- a/packager/hls/base/simple_hls_notifier_unittest.cc
 +++ b/packager/hls/base/simple_hls_notifier_unittest.cc
-@@ -9,6 +9,7 @@
- #include <cstddef>
- #include <cstdint>
- #include <filesystem>
-+#include <fstream>
- #include <iterator>
- #include <list>
- #include <memory>
-@@ -396,6 +397,52 @@ TEST_F(SimpleHlsNotifierTest, NotifyNewSegment) {
+@@ -396,6 +396,33 @@ TEST_F(SimpleHlsNotifierTest, NotifyNewSegment) {
    EXPECT_TRUE(notifier.Flush());
  }
  
-+TEST_F(SimpleHlsNotifierTest, SignalFileAddsDiscontinuityToNextSegment) {
-+  const std::filesystem::path signal_file =
-+      std::filesystem::temp_directory_path() /
-+      "shaka_hls_discontinuity_signal_test";
-+  std::filesystem::remove(signal_file);
-+  {
-+    std::ofstream initial_signal(signal_file);
-+    ASSERT_TRUE(initial_signal);
-+    initial_signal << "epoch-1\n";
-+  }
-+  hls_params_.discontinuity_signal_file = signal_file.string();
-+
-+  auto* mock_media_playlist =
-+      new MockMediaPlaylist("playlist.m3u8", "", "");
-+  auto factory = std::make_unique<MockMediaPlaylistFactory>();
-+  auto master_playlist = std::make_unique<MockMasterPlaylist>();
-+  EXPECT_CALL(*mock_media_playlist, SetMediaInfo(_)).WillOnce(Return(true));
-+  EXPECT_CALL(*factory, CreateMock(_, _, _, _))
-+      .WillOnce(Return(mock_media_playlist));
-+
++TEST_F(SimpleHlsNotifierTest, IngestPdtIsRequiredAndAppliedOncePerSegment) {
++  hls_params_.pdt_use_ingest_time = true;
++  auto* playlist = new MockMediaPlaylist("playlist.m3u8", "", "");
 +  SimpleHlsNotifier notifier(hls_params_);
-+  InjectMasterPlaylist(std::move(master_playlist), &notifier);
-+  InjectMediaPlaylistFactory(std::move(factory), &notifier);
-+  EXPECT_TRUE(notifier.Init());
-+  MediaInfo media_info;
-+  uint32_t stream_id = 0;
-+  EXPECT_TRUE(notifier.NotifyNewStream(
-+      media_info, "playlist.m3u8", "name", "groupid", &stream_id));
-+  EXPECT_CALL(*mock_media_playlist, GetLongestSegmentDuration())
-+      .WillOnce(Return(2.0))
-+      .WillOnce(Return(2.0));
-+  EXPECT_CALL(*mock_media_playlist, AddSegment(_, _, _, _, _)).Times(2);
-+  EXPECT_CALL(*mock_media_playlist, AddDiscontinuity()).Times(1);
-+
-+  EXPECT_TRUE(notifier.NotifyNewSegment(
-+      stream_id, "old.m4s", 0, kAnyDuration, 0, kAnySize));
++  const uint32_t stream =
++      SetupStream(kCencProtectionScheme, playlist, &notifier);
++  const absl::Time time = absl::UnixEpoch() + absl::Hours(14);
++  EXPECT_FALSE(notifier.NotifyProgramDateTime(stream + 1, time, 0));
++  EXPECT_FALSE(notifier.NotifyNewSegment(stream, "missing.ts", 0, 2, 0, 100));
++  EXPECT_CALL(*playlist, GetLongestSegmentDuration()).WillRepeatedly(Return(2));
 +  {
-+    std::ofstream next_signal(signal_file, std::ios::trunc);
-+    ASSERT_TRUE(next_signal);
-+    next_signal << "epoch-2\n";
++    InSequence sequence;
++    EXPECT_CALL(*playlist, SetNextProgramDateTime(time, 0));
++    EXPECT_CALL(*playlist, AddSegment(_, _, _, _, _));
++    EXPECT_CALL(*playlist, SetNextProgramDateTime(time + absl::Seconds(30), 2));
++    EXPECT_CALL(*playlist, AddSegment(_, _, _, _, _));
 +  }
-+  EXPECT_TRUE(notifier.NotifyNewSegment(
-+      stream_id, "new.m4s", 0, kAnyDuration, 0, kAnySize));
-+  std::filesystem::remove(signal_file);
++  EXPECT_TRUE(notifier.NotifyProgramDateTime(stream, time, 0));
++  EXPECT_FALSE(notifier.NotifyProgramDateTime(stream, time, 0));
++  EXPECT_TRUE(notifier.NotifyNewSegment(stream, "old.ts", 0, 2, 0, 100));
++  EXPECT_TRUE(
++      notifier.NotifyProgramDateTime(stream, time + absl::Seconds(30), 2));
++  EXPECT_TRUE(notifier.NotifyNewSegment(stream, "new.ts", 2, 2, 0, 100));
++  EXPECT_FALSE(notifier.NotifyProgramDateTime(stream, time, 1));
++  EXPECT_FALSE(notifier.NotifyNewSegment(stream, "missing.ts", 4, 2, 0, 100));
 +}
 +
  TEST_F(SimpleHlsNotifierTest, NotifyKeyFrame) {
    // Pointer released by SimpleHlsNotifier.
    MockMediaPlaylist* mock_media_playlist =
+diff --git a/packager/media/base/CMakeLists.txt b/packager/media/base/CMakeLists.txt
+index 6655aa9590b69fc1e5fbf2d2dc8518b695145dd0..59e2be00c098282fbfa1fe7d3095ae2943eb045d 100644
+--- a/packager/media/base/CMakeLists.txt
++++ b/packager/media/base/CMakeLists.txt
+@@ -33,6 +33,7 @@ add_library(media_base STATIC
+     key_fetcher.cc
+     key_source.cc
+     language_utils.cc
++    live_pdt_clock.cc
+     media_handler.cc
+     media_sample.cc
+     muxer.cc
+@@ -96,6 +97,7 @@ add_executable(media_base_unittest
+     decryptor_source_unittest.cc
+     http_key_fetcher_unittest.cc
+     id3_tag_unittest.cc
++    live_pdt_clock_unittest.cc
+     muxer_util_unittest.cc
+     offset_byte_queue_unittest.cc
+     producer_consumer_queue_unittest.cc
+diff --git a/packager/media/base/live_pdt_clock.cc b/packager/media/base/live_pdt_clock.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc0c5617e022dac1867461183bd478b3292881df
+--- /dev/null
++++ b/packager/media/base/live_pdt_clock.cc
+@@ -0,0 +1,88 @@
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file or at
++// https://developers.google.com/open-source/licenses/bsd
++
++#include <packager/media/base/live_pdt_clock.h>
++
++#include <chrono>
++#include <memory>
++#include <string>
++
++#include <absl/log/log.h>
++#include <absl/time/time.h>
++
++namespace shaka {
++namespace media {
++
++LivePdtClock::LivePdtClock(absl::Duration recovery_threshold)
++    : recovery_threshold_(recovery_threshold) {}
++
++Status LivePdtClock::Observe(uint32_t track_id,
++                             double pts_seconds,
++                             double dts_seconds,
++                             bool video_keyframe,
++                             absl::Time wall_time,
++                             std::chrono::steady_clock::time_point receive_time,
++                             std::shared_ptr<const LivePdtEpoch>* epoch) {
++  epoch->reset();
++  const auto last_dts = last_dts_seconds_.find(track_id);
++  if (last_dts != last_dts_seconds_.end() && dts_seconds < last_dts->second) {
++    return Status(error::PARSER_FAILURE,
++                  "Live PDT: DTS regressed on track " +
++                      std::to_string(track_id) +
++                      "; restart Packager with a new output generation.");
++  }
++  last_dts_seconds_[track_id] = dts_seconds;
++  if (!waiting_for_keyframe_ && last_receive_time_) {
++    const absl::Duration elapsed =
++        absl::Nanoseconds(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                              receive_time - *last_receive_time_)
++                              .count());
++    const absl::Duration media_elapsed =
++        absl::Seconds(dts_seconds - last_media_dts_seconds_);
++    if (elapsed > recovery_threshold_ &&
++        elapsed - media_elapsed > recovery_threshold_) {
++      waiting_for_keyframe_ = true;
++      LOG(INFO) << "Live PDT: input resumed after " << elapsed
++                << "; discarding samples until a video keyframe.";
++    }
++  }
++  last_receive_time_ = receive_time;
++  last_media_dts_seconds_ = dts_seconds;
++
++  if (!waiting_for_keyframe_ && epoch_ && track_id == video_track_id_) {
++    const absl::Duration elapsed =
++        absl::Nanoseconds(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                              receive_time - epoch_receive_time_)
++                              .count());
++    const auto drift =
++        elapsed - absl::Seconds(dts_seconds - epoch_dts_seconds_);
++    if (drift > recovery_threshold_) {
++      waiting_for_keyframe_ = true;
++      LOG(INFO) << "Live PDT: accumulated ingest drift " << drift
++                << "; waiting for a video keyframe.";
++    }
++  }
++
++  if (waiting_for_keyframe_) {
++    if (!video_keyframe)
++      return Status::OK;
++    const uint64_t sequence = epoch_ ? epoch_->sequence + 1 : 0;
++    epoch_ = std::make_shared<const LivePdtEpoch>(LivePdtEpoch{
++        wall_time - absl::Seconds(pts_seconds), pts_seconds, sequence});
++    epoch_receive_time_ = receive_time;
++    epoch_dts_seconds_ = dts_seconds;
++    video_track_id_ = track_id;
++    waiting_for_keyframe_ = false;
++    LOG(INFO) << "Live PDT: anchoring video keyframe at media time "
++              << pts_seconds << " to " << wall_time;
++  }
++  // Late audio from before the common boundary must not enter the new epoch.
++  if (pts_seconds < epoch_->first_pts_seconds)
++    return Status::OK;
++  *epoch = epoch_;
++  return Status::OK;
++}
++
++}  // namespace media
++}  // namespace shaka
+diff --git a/packager/media/base/live_pdt_clock.h b/packager/media/base/live_pdt_clock.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a21436502d0f6e0f63cd2f0f6f8364ca09a87ab
+--- /dev/null
++++ b/packager/media/base/live_pdt_clock.h
+@@ -0,0 +1,58 @@
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file or at
++// https://developers.google.com/open-source/licenses/bsd
++
++#ifndef PACKAGER_MEDIA_BASE_LIVE_PDT_CLOCK_H_
++#define PACKAGER_MEDIA_BASE_LIVE_PDT_CLOCK_H_
++
++#include <chrono>
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <optional>
++
++#include <absl/time/time.h>
++
++#include <packager/status.h>
++
++namespace shaka {
++namespace media {
++
++struct LivePdtEpoch {
++  absl::Time reference_time;
++  double first_pts_seconds;
++  uint64_t sequence = 0;
++};
++
++// One clock per input, shared by its selected video and audio streams.
++class LivePdtClock {
++ public:
++  explicit LivePdtClock(absl::Duration recovery_threshold);
++
++  void RequestDiscontinuity() { waiting_for_keyframe_ = true; }
++
++  // OK with a null epoch means the sample must wait for the recovery keyframe.
++  Status Observe(uint32_t track_id,
++                 double pts_seconds,
++                 double dts_seconds,
++                 bool video_keyframe,
++                 absl::Time wall_time,
++                 std::chrono::steady_clock::time_point receive_time,
++                 std::shared_ptr<const LivePdtEpoch>* epoch);
++
++ private:
++  const absl::Duration recovery_threshold_;
++  std::optional<std::chrono::steady_clock::time_point> last_receive_time_;
++  double last_media_dts_seconds_ = 0;
++  bool waiting_for_keyframe_ = true;
++  std::shared_ptr<const LivePdtEpoch> epoch_;
++  std::chrono::steady_clock::time_point epoch_receive_time_;
++  double epoch_dts_seconds_ = 0;
++  uint32_t video_track_id_ = 0;
++  std::map<uint32_t, double> last_dts_seconds_;
++};
++
++}  // namespace media
++}  // namespace shaka
++
++#endif  // PACKAGER_MEDIA_BASE_LIVE_PDT_CLOCK_H_
+diff --git a/packager/media/base/live_pdt_clock_unittest.cc b/packager/media/base/live_pdt_clock_unittest.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfc898307743f31e255c57fe6486f9ba7cb05314
+--- /dev/null
++++ b/packager/media/base/live_pdt_clock_unittest.cc
+@@ -0,0 +1,166 @@
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file or at
++// https://developers.google.com/open-source/licenses/bsd
++
++#include <packager/media/base/live_pdt_clock.h>
++
++#include <chrono>
++#include <cstdint>
++
++#include <absl/time/time.h>
++#include <gtest/gtest.h>
++
++namespace shaka {
++namespace media {
++namespace {
++
++std::chrono::steady_clock::time_point Monotonic(int milliseconds) {
++  return std::chrono::steady_clock::time_point{} +
++         std::chrono::milliseconds(milliseconds);
++}
++
++class TestClock : public LivePdtClock {
++ public:
++  using LivePdtClock::LivePdtClock;
++  using LivePdtClock::Observe;
++
++  std::shared_ptr<const LivePdtEpoch> Observe(
++      double pts,
++      bool keyframe,
++      absl::Time wall,
++      std::chrono::steady_clock::time_point receive) {
++    std::shared_ptr<const LivePdtEpoch> epoch;
++    EXPECT_TRUE(LivePdtClock::Observe(keyframe ? 0 : 1, pts, pts, keyframe,
++                                      wall, receive, &epoch)
++                    .ok());
++    return epoch;
++  }
++};
++
++TEST(LivePdtClockTest, SharesKeyframeAnchorWithAudio) {
++  TestClock clock(absl::Seconds(2));
++  const absl::Time start = absl::UnixEpoch() + absl::Hours(14);
++  EXPECT_EQ(nullptr, clock.Observe(100, false, start, Monotonic(0)));
++  const auto video = clock.Observe(
++      100.25, true, start + absl::Milliseconds(250), Monotonic(250));
++  ASSERT_NE(nullptr, video);
++  EXPECT_EQ(nullptr, clock.Observe(100, false, start, Monotonic(300)));
++  const auto audio = clock.Observe(
++      100.5, false, start + absl::Milliseconds(600), Monotonic(600));
++  ASSERT_EQ(video, audio);
++  EXPECT_EQ(start + absl::Milliseconds(500),
++            audio->reference_time + absl::Seconds(100.5));
++}
++
++TEST(LivePdtClockTest, RepeatedPausesCreateImmutableRecoveryEpochs) {
++  TestClock clock(absl::Seconds(2));
++  const absl::Time start = absl::UnixEpoch() + absl::Hours(14);
++  const auto first = clock.Observe(100, true, start, Monotonic(0));
++  ASSERT_NE(nullptr, first);
++  EXPECT_EQ(nullptr, clock.Observe(101, false, start + absl::Seconds(30),
++                                   Monotonic(30000)));
++  EXPECT_EQ(nullptr, clock.Observe(101.25, false, start + absl::Seconds(30.25),
++                                   Monotonic(30250)));
++  const auto second =
++      clock.Observe(102, true, start + absl::Seconds(31), Monotonic(31000));
++  ASSERT_NE(nullptr, second);
++  EXPECT_NE(first, second);
++  EXPECT_EQ(start + absl::Seconds(31),
++            second->reference_time + absl::Seconds(102));
++  EXPECT_EQ(start, first->reference_time + absl::Seconds(100));
++  EXPECT_EQ(second, clock.Observe(102.25, false, start + absl::Seconds(31.5),
++                                  Monotonic(31500)));
++  const auto third =
++      clock.Observe(103, true, start + absl::Seconds(61), Monotonic(61000));
++  ASSERT_NE(nullptr, third);
++  EXPECT_NE(second, third);
++  EXPECT_EQ(start + absl::Seconds(61),
++            third->reference_time + absl::Seconds(103));
++}
++
++TEST(LivePdtClockTest, DoesNotRebaseForWallClockStepsOrMatchingMediaGaps) {
++  TestClock clock(absl::Seconds(2));
++  const absl::Time start = absl::UnixEpoch() + absl::Hours(14);
++  const auto epoch = clock.Observe(100, true, start, Monotonic(0));
++  EXPECT_EQ(epoch,
++            clock.Observe(101, true, start + absl::Hours(1), Monotonic(1000)));
++  EXPECT_EQ(epoch,
++            clock.Observe(111, true, start + absl::Hours(1), Monotonic(11000)));
++}
++
++TEST(LivePdtClockTest, KeepsParserUnwrappedTimestampsInOneEpoch) {
++  TestClock clock(absl::Seconds(2));
++  const double wrap_seconds = static_cast<double>(int64_t{1} << 33) / 90000;
++  const absl::Time start = absl::UnixEpoch();
++  const auto epoch = clock.Observe(wrap_seconds - 1, true, start, Monotonic(0));
++  EXPECT_EQ(epoch, clock.Observe(wrap_seconds + 1, true,
++                                 start + absl::Seconds(2), Monotonic(2000)));
++}
++
++TEST(LivePdtClockTest, RapidVideoOrAudioTimestampResetFailsExplicitly) {
++  TestClock clock(absl::Seconds(2));
++  ASSERT_NE(nullptr, clock.Observe(100, true, absl::UnixEpoch(), Monotonic(0)));
++  ASSERT_NE(nullptr,
++            clock.Observe(100, false, absl::UnixEpoch(), Monotonic(0)));
++  for (uint32_t track : {0, 1}) {
++    std::shared_ptr<const LivePdtEpoch> epoch;
++    const Status status = clock.Observe(
++        track, 0, 0, track == 0, absl::UnixEpoch() + absl::Milliseconds(500),
++        Monotonic(500), &epoch);
++    EXPECT_EQ(error::PARSER_FAILURE, status.error_code());
++    EXPECT_EQ(nullptr, epoch);
++  }
++}
++
++TEST(LivePdtClockTest, BFramePtsReorderingDoesNotTriggerTimestampReset) {
++  TestClock clock(absl::Seconds(2));
++  std::shared_ptr<const LivePdtEpoch> initial;
++  ASSERT_TRUE(
++      clock.Observe(0, 100, 92, true, absl::UnixEpoch(), Monotonic(0), &initial)
++          .ok());
++  std::shared_ptr<const LivePdtEpoch> epoch;
++  ASSERT_TRUE(clock
++                  .Observe(0, 112, 96, false,
++                           absl::UnixEpoch() + absl::Seconds(4),
++                           Monotonic(4000), &epoch)
++                  .ok());
++  ASSERT_TRUE(clock
++                  .Observe(0, 104, 100, false,
++                           absl::UnixEpoch() + absl::Seconds(8),
++                           Monotonic(8000), &epoch)
++                  .ok());
++  EXPECT_EQ(initial, epoch);
++}
++
++TEST(LivePdtClockTest, RepeatedSmallPausesHaveBoundedAccumulatedDrift) {
++  TestClock clock(absl::Seconds(2));
++  const auto initial = clock.Observe(0, true, absl::UnixEpoch(), Monotonic(0));
++  for (int i = 1; i <= 10; ++i) {
++    const auto now = absl::UnixEpoch() + absl::Milliseconds(2500 * i);
++    const auto epoch = clock.Observe(i, true, now, Monotonic(2500 * i));
++    ASSERT_NE(nullptr, epoch);
++    EXPECT_LE(now - (epoch->reference_time + absl::Seconds(i)),
++              absl::Seconds(2));
++  }
++  EXPECT_EQ(absl::UnixEpoch(), initial->reference_time);
++}
++
++TEST(LivePdtClockTest, SignalRequestsCoalesceAtOneSharedVideoKeyframe) {
++  TestClock clock(absl::Seconds(2));
++  auto before = clock.Observe(0, true, absl::UnixEpoch(), Monotonic(0));
++  clock.RequestDiscontinuity();
++  clock.RequestDiscontinuity();
++  EXPECT_EQ(nullptr,
++            clock.Observe(0.5, false, absl::UnixEpoch(), Monotonic(500)));
++  auto video = clock.Observe(1, true, absl::UnixEpoch() + absl::Seconds(1),
++                             Monotonic(1000));
++  auto audio = clock.Observe(1, false, absl::UnixEpoch() + absl::Seconds(1),
++                             Monotonic(1001));
++  ASSERT_NE(nullptr, video);
++  EXPECT_EQ(video, audio);
++  EXPECT_EQ(before->sequence + 1, video->sequence);
++}
++
++}  // namespace
++}  // namespace media
++}  // namespace shaka
+diff --git a/packager/media/base/media_handler.h b/packager/media/base/media_handler.h
+index 75f44af294d0a62107a16edf8c84124696b99fec..3715db6bb5c33a6ceadfef7e8502493b13370ddd 100644
+--- a/packager/media/base/media_handler.h
++++ b/packager/media/base/media_handler.h
+@@ -11,10 +11,13 @@
+ #include <cstdint>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+ 
++#include <absl/time/time.h>
++
+ #include <packager/media/base/encryption_config.h>
+ #include <packager/media/base/media_sample.h>
+ #include <packager/media/base/stream_info.h>
+@@ -65,6 +68,8 @@ struct SegmentInfo {
+   int64_t start_timestamp = -1;
+   int64_t duration = 0;
+   int64_t segment_number = 1;
++  std::optional<absl::Time> program_date_time;
++  uint64_t program_date_time_sequence = 0;
+   // This is only available if key rotation is enabled. Note that we may have
+   // a |key_rotation_encryption_config| even if the segment is not encrypted,
+   // which is the case for clear lead.
+diff --git a/packager/media/base/media_sample.cc b/packager/media/base/media_sample.cc
+index a7259269c4b9d51652ee81162f43ae65fa62c18b..d2d0c5bacec1dc144cab936aa56362585806452c 100644
+--- a/packager/media/base/media_sample.cc
++++ b/packager/media/base/media_sample.cc
+@@ -91,6 +91,7 @@ std::shared_ptr<MediaSample> MediaSample::Clone() const {
+   new_media_sample->dts_ = dts_;
+   new_media_sample->pts_ = pts_;
+   new_media_sample->duration_ = duration_;
++  new_media_sample->live_pdt_epoch_ = live_pdt_epoch_;
+   new_media_sample->is_key_frame_ = is_key_frame_;
+   new_media_sample->is_encrypted_ = is_encrypted_;
+   new_media_sample->data_ = data_;
+diff --git a/packager/media/base/media_sample.h b/packager/media/base/media_sample.h
+index e9a5aa9fd7d60849bac6e815bb48c4e93f402ee3..b3f475db023e31a107d460dc1d21a07224cf2a26 100644
+--- a/packager/media/base/media_sample.h
++++ b/packager/media/base/media_sample.h
+@@ -18,6 +18,7 @@
+ 
+ #include <packager/macros/classes.h>
+ #include <packager/media/base/decrypt_config.h>
++#include <packager/media/base/live_pdt_clock.h>
+ 
+ namespace shaka {
+ namespace media {
+@@ -148,6 +149,13 @@ class MediaSample {
+   const std::string& config_id() const { return config_id_; }
+   void set_config_id(const std::string& config_id) { config_id_ = config_id; }
+ 
++  const std::shared_ptr<const LivePdtEpoch>& live_pdt_epoch() const {
++    return live_pdt_epoch_;
++  }
++  void set_live_pdt_epoch(std::shared_ptr<const LivePdtEpoch> epoch) {
++    live_pdt_epoch_ = std::move(epoch);
++  }
++
+  protected:
+   // Made it protected to disallow the constructor to be called directly.
+   // Create a MediaSample. Buffer will be padded and aligned as necessary.
+@@ -181,6 +189,7 @@ class MediaSample {
+   // Text specific fields.
+   // For now this is the cue identifier for WebVTT.
+   std::string config_id_;
++  std::shared_ptr<const LivePdtEpoch> live_pdt_epoch_;
+ 
+   // Decrypt configuration.
+   std::unique_ptr<DecryptConfig> decrypt_config_;
+diff --git a/packager/media/base/muxer.cc b/packager/media/base/muxer.cc
+index 0bebad9cfb57b5bb88a2f26205ea1a4c97fdf0b0..d7c1ecb67dc2be639a5ff47eace6c1779fb1a59c 100644
+--- a/packager/media/base/muxer.cc
++++ b/packager/media/base/muxer.cc
+@@ -81,6 +81,12 @@ Status Muxer::Process(std::unique_ptr<StreamData> stream_data) {
+           muxer_listener_->OnEncryptionStart();
+         }
+       }
++      if (muxer_listener_ && !segment_info.is_subsegment &&
++          segment_info.program_date_time) {
++        muxer_listener_->OnProgramDateTime(
++            *segment_info.program_date_time,
++            segment_info.program_date_time_sequence);
++      }
+       return FinalizeSegment(stream_data->stream_index, segment_info);
+     }
+     case StreamDataType::kMediaSample:
+diff --git a/packager/media/chunking/chunking_handler.cc b/packager/media/chunking/chunking_handler.cc
+index 02d08221a651e46dad56f79fb3d152532a73b7b4..fb75994d2b610c283909cb67d9ff4029d97a01b2 100644
+--- a/packager/media/chunking/chunking_handler.cc
++++ b/packager/media/chunking/chunking_handler.cc
+@@ -15,6 +15,7 @@
+ 
+ #include <absl/log/check.h>
+ #include <absl/log/log.h>
++#include <absl/time/time.h>
+ 
+ #include <packager/chunking_params.h>
+ #include <packager/macros/status.h>
+@@ -104,6 +105,13 @@ Status ChunkingHandler::OnMediaSample(
+ 
+   const int64_t timestamp = sample->pts();
+ 
++  if (sample->live_pdt_epoch() && sample->live_pdt_epoch() != live_pdt_epoch_) {
++    RETURN_IF_ERROR(EndSegmentIfStarted());
++    segment_start_time_.reset();
++    subsegment_start_time_.reset();
++    live_pdt_epoch_ = sample->live_pdt_epoch();
++  }
++
+   bool started_new_segment = false;
+   const bool can_start_new_segment =
+       sample->is_key_frame() || !chunking_params_.segment_sap_aligned;
+@@ -185,6 +193,12 @@ Status ChunkingHandler::EndSegmentIfStarted() {
+   segment_info->start_timestamp = unwrapped_start;
+   segment_info->duration = unwrapped_max - unwrapped_start;
+   segment_info->segment_number = segment_number_++;
++  if (live_pdt_epoch_) {
++    segment_info->program_date_time =
++        live_pdt_epoch_->reference_time +
++        absl::Seconds(static_cast<double>(*segment_start_time_) / time_scale_);
++    segment_info->program_date_time_sequence = live_pdt_epoch_->sequence;
++  }
+ 
+   DVLOG(2) << "ChunkingHandler: Segment " << segment_info->segment_number
+            << " start=" << unwrapped_start
+@@ -197,7 +211,8 @@ Status ChunkingHandler::EndSegmentIfStarted() {
+     segment_info->is_final_chunk_in_seg = true;
+   }
+ 
+-  return DispatchSegmentInfo(kStreamIndex, std::move(segment_info));
++  RETURN_IF_ERROR(DispatchSegmentInfo(kStreamIndex, std::move(segment_info)));
++  return Status::OK;
+ }
+ 
+ Status ChunkingHandler::EndSubsegmentIfStarted() const {
+diff --git a/packager/media/chunking/chunking_handler.h b/packager/media/chunking/chunking_handler.h
+index 0158d8a91dd766d6176f704a270cb3369c9e8f5d..28bd3dea82063e37d8cf09c7ab6591876c85b47c 100644
+--- a/packager/media/chunking/chunking_handler.h
++++ b/packager/media/chunking/chunking_handler.h
+@@ -13,6 +13,7 @@
+ #include <optional>
+ 
+ #include <packager/chunking_params.h>
++#include <packager/media/base/live_pdt_clock.h>
+ #include <packager/media/base/media_handler.h>
+ #include <packager/media/base/media_sample.h>
+ #include <packager/media/base/stream_info.h>
+@@ -100,6 +101,7 @@ class ChunkingHandler : public MediaHandler {
+   // values, handling wrap-around at 2^33. This ensures SegmentInfo timestamps
+   // are always increasing even when input timestamps wrap around.
+   PtsUnwrapper pts_unwrapper_;
++  std::shared_ptr<const LivePdtEpoch> live_pdt_epoch_;
+ };
+ 
+ }  // namespace media
+diff --git a/packager/media/chunking/chunking_handler_unittest.cc b/packager/media/chunking/chunking_handler_unittest.cc
+index f0203f37b863f1e7ae3195ba0134f680770c65bc..ffe4ed2cbfbfb9c7424fe8f4e968f165032cd709 100644
+--- a/packager/media/chunking/chunking_handler_unittest.cc
++++ b/packager/media/chunking/chunking_handler_unittest.cc
+@@ -10,11 +10,15 @@
+ #include <cstdint>
+ #include <memory>
+ #include <utility>
++#include <vector>
++
++#include <absl/time/time.h>
+ 
+ #include <gmock/gmock.h>
+ #include <gtest/gtest.h>
+ 
+ #include <packager/chunking_params.h>
++#include <packager/media/base/live_pdt_clock.h>
+ #include <packager/media/base/media_handler.h>
+ #include <packager/media/base/media_handler_test_base.h>
+ #include <packager/status.h>
+@@ -58,6 +62,42 @@ class ChunkingHandlerTest : public MediaHandlerGraphTestBase {
+   std::shared_ptr<ChunkingHandler> chunking_handler_;
+ };
+ 
++TEST_F(ChunkingHandlerTest,
++       RecoveryEpochClosesPartialSegmentAndPreservesSkippedEpochs) {
++  ChunkingParams params;
++  params.segment_duration_in_seconds = 2;
++  SetUpChunkingHandler(1, params);
++  ASSERT_OK(Process(StreamData::FromStreamInfo(
++      kStreamIndex, GetVideoStreamInfo(kTimeScale1))));
++  const auto before = std::make_shared<const LivePdtEpoch>(
++      LivePdtEpoch{absl::UnixEpoch() + absl::Seconds(100), 1});
++  const auto after = std::make_shared<const LivePdtEpoch>(
++      LivePdtEpoch{absl::UnixEpoch() + absl::Seconds(130), 1.5, 2});
++  for (int64_t timestamp : {1000, 1250, 1500, 1750, 2000}) {
++    auto sample = GetMediaSample(timestamp, 250, true);
++    sample->set_live_pdt_epoch(timestamp < 1500 ? before : after);
++    ASSERT_OK(Process(StreamData::FromMediaSample(kStreamIndex, sample)));
++  }
++  ASSERT_OK(OnFlushRequest(kStreamIndex));
++  std::vector<std::shared_ptr<const SegmentInfo>> segments;
++  for (const auto& data : GetOutputStreamDataVector()) {
++    if (data->stream_data_type == StreamDataType::kSegmentInfo)
++      segments.push_back(data->segment_info);
++  }
++  ASSERT_EQ(3u, segments.size());
++  EXPECT_EQ(1000, segments[0]->start_timestamp);
++  EXPECT_EQ(500, segments[0]->duration);
++  EXPECT_EQ(absl::UnixEpoch() + absl::Seconds(101),
++            segments[0]->program_date_time);
++  EXPECT_EQ(0u, segments[0]->program_date_time_sequence);
++  EXPECT_EQ(1500, segments[1]->start_timestamp);
++  EXPECT_EQ(500, segments[1]->duration);
++  EXPECT_EQ(absl::UnixEpoch() + absl::Seconds(131.5),
++            segments[1]->program_date_time);
++  EXPECT_EQ(2u, segments[1]->program_date_time_sequence);
++  EXPECT_EQ(2u, segments[2]->program_date_time_sequence);
++}
++
+ TEST_F(ChunkingHandlerTest, AudioNoSubsegmentsThenFlush) {
+   ChunkingParams chunking_params;
+   chunking_params.segment_duration_in_seconds = 1;
+diff --git a/packager/media/demuxer/demuxer.cc b/packager/media/demuxer/demuxer.cc
+index d4446bf91d88f62ee668d603de6f780c30c92195..bd3cce563c050f5084be681e71ba749ae29eb18c 100644
+--- a/packager/media/demuxer/demuxer.cc
++++ b/packager/media/demuxer/demuxer.cc
+@@ -6,12 +6,18 @@
+ 
+ #include <packager/media/demuxer/demuxer.h>
+ 
++#include <chrono>
++
++#include <absl/time/clock.h>
++
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
++#include <fstream>
+ #include <functional>
+ #include <memory>
++#include <set>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -97,6 +103,33 @@ Demuxer::~Demuxer() {
+     media_file_->Close();
+ }
+ 
++Status Demuxer::EnableLivePdt(absl::Duration recovery_threshold,
++                              const std::string& signal_file) {
++  live_pdt_clock_ = std::make_unique<LivePdtClock>(recovery_threshold);
++  discontinuity_signal_file_ = signal_file;
++  return RefreshDiscontinuitySignal(true);
++}
++
++Status Demuxer::RefreshDiscontinuitySignal(bool initialize) {
++  if (discontinuity_signal_file_.empty())
++    return Status::OK;
++  std::ifstream input(discontinuity_signal_file_);
++  std::string token;
++  if (!input || (!std::getline(input, token) && !input.eof())) {
++    return Status(error::FILE_FAILURE,
++                  "Cannot read HLS discontinuity signal file: " +
++                      discontinuity_signal_file_);
++  }
++  if (!token.empty() && token != last_discontinuity_signal_) {
++    last_discontinuity_signal_ = token;
++    if (!initialize) {
++      live_pdt_clock_->RequestDiscontinuity();
++      LOG(INFO) << "Live PDT: applying signal at a shared video keyframe.";
++    }
++  }
++  return Status::OK;
++}
++
+ void Demuxer::SetKeySource(std::unique_ptr<KeySource> key_source) {
+   key_source_ = std::move(key_source);
+ }
+@@ -132,6 +165,8 @@ Status Demuxer::Run() {
+     return Status(error::CANCELLED, "Demuxer run cancelled");
+ 
+   if (status.error_code() == error::END_OF_STREAM) {
++    if (!DrainLivePdtAudio(true))
++      return Status(error::PARSER_FAILURE, "Failed to flush live PDT audio.");
+     for (size_t stream_index : stream_indexes_) {
+       status = FlushDownstream(stream_index);
+       if (!status.ok())
+@@ -295,6 +330,8 @@ void Demuxer::ParserInitEvent(
+     const bool handler_set =
+         output_handlers().find(stream_index) != output_handlers().end();
+     if (handler_set) {
++      if (live_pdt_clock_)
++        live_pdt_streams_[stream_info->track_id()] = stream_info;
+       track_id_to_stream_index_map_[stream_info->track_id()] = stream_index;
+       stream_indexes_.push_back(stream_index);
+       auto iter = language_overrides_.find(stream_index);
+@@ -316,6 +353,25 @@ void Demuxer::ParserInitEvent(
+     }
+     ++base_stream_index;
+   }
++  if (live_pdt_clock_) {
++    size_t video_count = 0;
++    for (const auto& stream : live_pdt_streams_) {
++      if (stream.second->stream_type() == kStreamVideo)
++        ++video_count;
++      if (stream.second->time_scale() <= 0 ||
++          (stream.second->stream_type() != kStreamVideo &&
++           stream.second->stream_type() != kStreamAudio)) {
++        init_event_status_.Update(Status(
++            error::INVALID_ARGUMENT,
++            "Ingest PDT requires audio/video streams with valid timescales."));
++      }
++    }
++    if (video_count != 1) {
++      init_event_status_.Update(
++          Status(error::INVALID_ARGUMENT,
++                 "Ingest PDT requires exactly one selected video stream."));
++    }
++  }
+   all_streams_ready_ = true;
+ }
+ 
+@@ -376,10 +432,79 @@ bool Demuxer::PushMediaSample(uint32_t track_id,
+   }
+   if (stream_index_iter->second == kInvalidStreamIndex)
+     return true;
+-  Status status = DispatchMediaSample(stream_index_iter->second, sample);
++  if (!live_pdt_clock_)
++    return DispatchSelectedMediaSample(track_id, std::move(sample));
++
++  const auto& info = live_pdt_streams_.at(track_id);
++  const double pts = static_cast<double>(sample->pts()) / info->time_scale();
++  if (info->stream_type() == kStreamAudio) {
++    if (live_pdt_audio_queue_.size() >= kQueuedSamplesLimit) {
++      LOG(ERROR)
++          << "Live PDT audio queue limit reached while waiting for video.";
++      return false;
++    }
++    live_pdt_audio_queue_.emplace_back(track_id, std::move(sample));
++    if (!live_pdt_video_pts_ || pts > *live_pdt_video_pts_)
++      return true;
++  } else {
++    if (!DispatchSelectedMediaSample(track_id, std::move(sample)))
++      return false;
++    live_pdt_video_pts_ =
++        live_pdt_video_pts_ ? std::max(*live_pdt_video_pts_, pts) : pts;
++  }
++  return DrainLivePdtAudio(false);
++}
++
++bool Demuxer::DrainLivePdtAudio(bool end_of_stream) {
++  // Hold audio ahead of video until the video keyframe chooses its epoch.
++  std::set<uint32_t> blocked_tracks;
++  for (auto it = live_pdt_audio_queue_.begin();
++       it != live_pdt_audio_queue_.end();) {
++    const double pts = static_cast<double>(it->sample->pts()) /
++                       live_pdt_streams_.at(it->track_id)->time_scale();
++    if (!end_of_stream && (!live_pdt_video_pts_ || pts > *live_pdt_video_pts_ ||
++                           blocked_tracks.count(it->track_id))) {
++      blocked_tracks.insert(it->track_id);
++      ++it;
++      continue;
++    }
++    const uint32_t track_id = it->track_id;
++    auto sample = std::move(it->sample);
++    it = live_pdt_audio_queue_.erase(it);
++    if (!DispatchSelectedMediaSample(track_id, std::move(sample)))
++      return false;
++  }
++  return true;
++}
++
++bool Demuxer::DispatchSelectedMediaSample(uint32_t track_id,
++                                          std::shared_ptr<MediaSample> sample) {
++  if (live_pdt_clock_) {
++    const auto& info = live_pdt_streams_.at(track_id);
++    const bool keyframe =
++        info->stream_type() == kStreamVideo && sample->is_key_frame();
++    Status timing_status =
++        keyframe ? RefreshDiscontinuitySignal(false) : Status::OK;
++    std::shared_ptr<const LivePdtEpoch> epoch;
++    if (timing_status.ok()) {
++      timing_status = live_pdt_clock_->Observe(
++          track_id, static_cast<double>(sample->pts()) / info->time_scale(),
++          static_cast<double>(sample->dts()) / info->time_scale(), keyframe,
++          absl::Now(), std::chrono::steady_clock::now(), &epoch);
++    }
++    if (!timing_status.ok()) {
++      LOG(ERROR) << timing_status;
++      init_event_status_.Update(timing_status);
++      return false;
++    }
++    if (!epoch)
++      return true;
++    sample->set_live_pdt_epoch(std::move(epoch));
++  }
++  const size_t stream_index = track_id_to_stream_index_map_.at(track_id);
++  Status status = DispatchMediaSample(stream_index, sample);
+   if (!status.ok()) {
+-    LOG(ERROR) << "Failed to process sample " << stream_index_iter->second
+-               << " " << status;
++    LOG(ERROR) << "Failed to process sample " << stream_index << " " << status;
+     return false;
+   }
+   return true;
+diff --git a/packager/media/demuxer/demuxer.h b/packager/media/demuxer/demuxer.h
+index e1af05aa7136c55fe0bcd5b30de6ed4978b66659..30090a5acb663e1c88d3dbc85d2c698f74ce88bf 100644
+--- a/packager/media/demuxer/demuxer.h
++++ b/packager/media/demuxer/demuxer.h
+@@ -12,10 +12,14 @@
+ #include <deque>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
++#include <absl/time/time.h>
++
+ #include <packager/media/base/container_names.h>
++#include <packager/media/base/live_pdt_clock.h>
+ #include <packager/media/base/media_handler.h>
+ #include <packager/media/base/text_sample.h>
+ #include <packager/media/origin/origin_handler.h>
+@@ -84,6 +88,9 @@ class Demuxer : public OriginHandler {
+     input_format_ = input_format;
+   }
+ 
++  Status EnableLivePdt(absl::Duration recovery_threshold,
++                       const std::string& signal_file);
++
+  protected:
+   /// @name MediaHandler implementation overrides.
+   /// @{
+@@ -100,6 +107,7 @@ class Demuxer : public OriginHandler {
+   /// @}
+ 
+  private:
++  friend class DemuxerTest;
+   Demuxer(const Demuxer&) = delete;
+   Demuxer& operator=(const Demuxer&) = delete;
+ 
+@@ -130,6 +138,9 @@ class Demuxer : public OriginHandler {
+                           std::shared_ptr<TextSample> sample);
+   // Helper function to push the sample to corresponding stream.
+   bool PushMediaSample(uint32_t track_id, std::shared_ptr<MediaSample> sample);
++  bool DispatchSelectedMediaSample(uint32_t track_id,
++                                   std::shared_ptr<MediaSample> sample);
++  bool DrainLivePdtAudio(bool end_of_stream);
+   bool PushTextSample(uint32_t track_id, std::shared_ptr<TextSample> sample);
+ 
+   // Read from the source and send it to the parser.
+@@ -159,6 +170,13 @@ class Demuxer : public OriginHandler {
+   Status init_event_status_;
+   // Explicitly defined input format, for avoiding autodetection.
+   std::string input_format_;
++  std::unique_ptr<LivePdtClock> live_pdt_clock_;
++  std::map<uint32_t, std::shared_ptr<StreamInfo>> live_pdt_streams_;
++  std::deque<QueuedSample<MediaSample>> live_pdt_audio_queue_;
++  std::optional<double> live_pdt_video_pts_;
++  Status RefreshDiscontinuitySignal(bool initialize);
++  std::string discontinuity_signal_file_;
++  std::string last_discontinuity_signal_;
+ };
+ 
+ }  // namespace media
+diff --git a/packager/media/demuxer/demuxer_unittest.cc b/packager/media/demuxer/demuxer_unittest.cc
+index 740a2acde52a852c691212bbdd98b75014715d1c..2564af8d6ce511588c83f015e818fdba4c081390 100644
+--- a/packager/media/demuxer/demuxer_unittest.cc
++++ b/packager/media/demuxer/demuxer_unittest.cc
+@@ -7,6 +7,7 @@
+ #include <packager/media/demuxer/demuxer.h>
+ 
+ #include <cstdint>
++#include <fstream>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+@@ -14,6 +15,8 @@
+ #include <gmock/gmock.h>
+ #include <gtest/gtest.h>
+ 
++#include <absl/time/time.h>
++#include <packager/file/file_test_util.h>
+ #include <packager/media/base/key_source.h>
+ #include <packager/media/base/media_handler_test_base.h>
+ #include <packager/media/base/raw_key_source.h>
+@@ -39,6 +42,23 @@ class MockKeySource : public RawKeySource {
+ 
+ class DemuxerTest : public MediaHandlerGraphTestBase {
+  protected:
++  void SetUpLive(const std::string& signal_file = "") {
++    live_ = std::make_shared<Demuxer>("unused");
++    SetUpGraph(0, 2, live_);
++    ASSERT_OK(live_->Initialize());
++    ASSERT_OK(live_->EnableLivePdt(absl::Seconds(2), signal_file));
++    live_->live_pdt_streams_[0] = GetVideoStreamInfo(1000);
++    live_->live_pdt_streams_[1] = GetAudioStreamInfo(1000);
++    live_->track_id_to_stream_index_map_[0] = 0;
++    live_->track_id_to_stream_index_map_[1] = 1;
++  }
++
++  bool PushLive(uint32_t track, int64_t pts, bool keyframe = false) {
++    return live_->PushMediaSample(track, GetMediaSample(pts, 100, keyframe));
++  }
++
++  std::shared_ptr<Demuxer> live_;
++
+   EncryptionKey GetMockEncryptionKey() {
+     const uint8_t kKeyId[]{
+         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+@@ -55,6 +75,55 @@ class DemuxerTest : public MediaHandlerGraphTestBase {
+   }
+ };
+ 
++TEST_F(DemuxerTest, SignalEpochWaitsForVideoEvenWhenAudioArrivesAhead) {
++  TempFile signal;
++  std::ofstream(signal.path()) << "epoch-0\n";
++  SetUpLive(signal.path());
++  ASSERT_TRUE(PushLive(0, 0, true));
++  ASSERT_TRUE(PushLive(1, 0));
++  ASSERT_TRUE(PushLive(0, 1000));
++  ASSERT_TRUE(PushLive(1, 2000));
++  ASSERT_EQ(3u, GetOutputStreamDataVector().size());
++
++  std::ofstream(signal.path(), std::ios::trunc) << "epoch-1\n";
++  ASSERT_TRUE(PushLive(0, 1500));
++  ASSERT_EQ(0u, GetOutputStreamDataVector()
++                    .back()
++                    ->media_sample->live_pdt_epoch()
++                    ->sequence);
++  ASSERT_TRUE(PushLive(0, 2000, true));
++  const auto& output = GetOutputStreamDataVector();
++  ASSERT_EQ(6u, output.size());
++  const auto video = output[4]->media_sample;
++  const auto audio = output[5]->media_sample;
++  EXPECT_EQ(2000, video->pts());
++  EXPECT_EQ(2000, audio->pts());
++  EXPECT_EQ(video->live_pdt_epoch(), audio->live_pdt_epoch());
++  EXPECT_EQ(1u, video->live_pdt_epoch()->sequence);
++}
++
++TEST_F(DemuxerTest, LiveTimestampResetReturnsFailureInsteadOfSilentDrop) {
++  SetUpLive();
++  ASSERT_TRUE(PushLive(0, 100000, true));
++  EXPECT_FALSE(PushLive(0, 0, true));
++  EXPECT_EQ(1u, GetOutputStreamDataVector().size());
++}
++
++TEST_F(DemuxerTest, LiveAudioQueueIsBoundedWhileVideoIsMissing) {
++  SetUpLive();
++  for (int i = 0; i < 10000; ++i)
++    ASSERT_TRUE(PushLive(1, i));
++  EXPECT_FALSE(PushLive(1, 10000));
++}
++
++TEST_F(DemuxerTest, MissingConfiguredSignalFileFailsExplicitly) {
++  TempFile signal;
++  Demuxer demuxer("unused");
++  EXPECT_EQ(error::FILE_FAILURE,
++            demuxer.EnableLivePdt(absl::Seconds(2), signal.path() + ".missing")
++                .error_code());
++}
++
+ TEST_F(DemuxerTest, FileNotFound) {
+   Demuxer demuxer("file_not_exist.mp4");
+   EXPECT_EQ(error::FILE_FAILURE, demuxer.Run().error_code());
+diff --git a/packager/media/event/combined_muxer_listener.cc b/packager/media/event/combined_muxer_listener.cc
+index baaac8d43fb60afd5e076bdf7faff51a72a2ba0a..58cb3bfc6ae1652380de75f7e1acd43610ad6a9f 100644
+--- a/packager/media/event/combined_muxer_listener.cc
++++ b/packager/media/event/combined_muxer_listener.cc
+@@ -12,6 +12,8 @@
+ #include <utility>
+ #include <vector>
+ 
++#include <absl/time/time.h>
++
+ #include <packager/media/base/fourccs.h>
+ #include <packager/media/event/muxer_listener.h>
+ 
+@@ -64,6 +66,12 @@ void CombinedMuxerListener::OnSampleDurationReady(int32_t sample_duration) {
+   }
+ }
+ 
++void CombinedMuxerListener::OnProgramDateTime(absl::Time program_time,
++                                              uint64_t sequence) {
++  for (auto& listener : muxer_listeners_)
++    listener->OnProgramDateTime(program_time, sequence);
++}
++
+ void CombinedMuxerListener::OnSegmentDurationReady() {
+   for (auto& listener : muxer_listeners_) {
+     listener->OnSegmentDurationReady();
+diff --git a/packager/media/event/combined_muxer_listener.h b/packager/media/event/combined_muxer_listener.h
+index 6b3d62f69a3fe6beff3a5f8fad5f9ad8a39d0785..b7b93639024a15b9c013c902c44d945b29400781 100644
+--- a/packager/media/event/combined_muxer_listener.h
++++ b/packager/media/event/combined_muxer_listener.h
+@@ -13,6 +13,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include <absl/time/time.h>
++
+ #include <packager/media/base/fourccs.h>
+ #include <packager/media/event/muxer_listener.h>
+ 
+@@ -42,6 +44,7 @@ class CombinedMuxerListener : public MuxerListener {
+                     ContainerType container_type) override;
+   void OnAvailabilityOffsetReady() override;
+   void OnSampleDurationReady(int32_t sample_duration) override;
++  void OnProgramDateTime(absl::Time program_time, uint64_t sequence) override;
+   void OnSegmentDurationReady() override;
+   void OnMediaEnd(const MediaRanges& media_ranges,
+                   float duration_seconds) override;
+diff --git a/packager/media/event/hls_notify_muxer_listener.cc b/packager/media/event/hls_notify_muxer_listener.cc
+index 613acbe79dee2d945ecb90f12f803069953d97f8..e4a16cff5796e728c5861156c94731d2fa0d7200 100644
+--- a/packager/media/event/hls_notify_muxer_listener.cc
++++ b/packager/media/event/hls_notify_muxer_listener.cc
+@@ -16,6 +16,7 @@
+ 
+ #include <absl/log/check.h>
+ #include <absl/log/log.h>
++#include <absl/time/time.h>
+ 
+ #include <packager/hls/base/hls_notifier.h>
+ #include <packager/macros/compiler.h>
+@@ -254,6 +255,14 @@ void HlsNotifyMuxerListener::OnMediaEnd(const MediaRanges& media_ranges,
+   hls_notifier_->NotifyEndOfStream();
+ }
+ 
++void HlsNotifyMuxerListener::OnProgramDateTime(absl::Time program_time,
++                                               uint64_t sequence) {
++  CHECK(stream_id_);
++  LOG_IF(ERROR, !hls_notifier_->NotifyProgramDateTime(*stream_id_, program_time,
++                                                      sequence))
++      << "Failed to set segment program date time.";
++}
++
+ void HlsNotifyMuxerListener::OnNewSegment(const std::string& file_name,
+                                           int64_t start_time,
+                                           int64_t duration,
+diff --git a/packager/media/event/hls_notify_muxer_listener.h b/packager/media/event/hls_notify_muxer_listener.h
+index ca96628fb50b1c6f18e24dfaa95b099fcda5bb75..d2a7d390568d8e63c3576c994f61ba845fbe4dfd 100644
+--- a/packager/media/event/hls_notify_muxer_listener.h
++++ b/packager/media/event/hls_notify_muxer_listener.h
+@@ -13,6 +13,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include <absl/time/time.h>
++
+ #include <packager/media/base/fourccs.h>
+ #include <packager/media/event/event_info.h>
+ #include <packager/media/event/muxer_listener.h>
+@@ -69,6 +71,7 @@ class HlsNotifyMuxerListener : public MuxerListener {
+                     int32_t time_scale,
+                     ContainerType container_type) override;
+   void OnSampleDurationReady(int32_t sample_duration) override;
++  void OnProgramDateTime(absl::Time program_time, uint64_t sequence) override;
+   void OnMediaEnd(const MediaRanges& media_ranges,
+                   float duration_seconds) override;
+   void OnNewSegment(const std::string& file_name,
+diff --git a/packager/media/event/hls_notify_muxer_listener_unittest.cc b/packager/media/event/hls_notify_muxer_listener_unittest.cc
+index 733e394017881efc5295d4efc0b8a7fabc5b69c5..1fa9c9c9fc765398238284e5c2945330f0f9cd70 100644
+--- a/packager/media/event/hls_notify_muxer_listener_unittest.cc
++++ b/packager/media/event/hls_notify_muxer_listener_unittest.cc
+@@ -52,6 +52,7 @@ class MockHlsNotifier : public hls::HlsNotifier {
+                     uint32_t* stream_id));
+   MOCK_METHOD2(NotifySampleDuration,
+                bool(uint32_t stream_id, int32_t sample_duration));
++  MOCK_METHOD3(NotifyProgramDateTime, bool(uint32_t, absl::Time, uint64_t));
+   MOCK_METHOD6(NotifyNewSegment,
+                bool(uint32_t stream_id,
+                     const std::string& segment_name,
+diff --git a/packager/media/event/muxer_listener.h b/packager/media/event/muxer_listener.h
+index 5ca2c8ce6a2a04c5de5d29fa3d271db38f566ef9..35da33a955e0199f1c634cd4408024517d7a210b 100644
+--- a/packager/media/event/muxer_listener.h
++++ b/packager/media/event/muxer_listener.h
+@@ -14,6 +14,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include <absl/time/time.h>
++
+ #include <packager/macros/compiler.h>
+ #include <packager/media/base/fourccs.h>
+ #include <packager/media/base/range.h>
+@@ -107,6 +109,9 @@ class MuxerListener {
+   /// @param sample_duration in timescale of the media.
+   virtual void OnSampleDurationReady(int32_t sample_duration) = 0;
+ 
++  // Timing of the segment about to be finalized, not its file-write time.
++  virtual void OnProgramDateTime(absl::Time, uint64_t) {}
++
+   /// Called when LL-DASH streaming starts.
+   virtual void OnSegmentDurationReady() {}
+ 
+diff --git a/packager/packager.cc b/packager/packager.cc
+index 5ea8fb19c3ebc1d864547e5b13636e37f03cf15d..60bcf27d5d2a6f881eaf2f1212775098ed005033 100644
+--- a/packager/packager.cc
++++ b/packager/packager.cc
+@@ -24,6 +24,7 @@
+ #include <absl/strings/ascii.h>
+ #include <absl/strings/match.h>
+ #include <absl/strings/str_format.h>
++#include <absl/time/time.h>
+ 
+ #include <packager/app/job_manager.h>
+ #include <packager/app/muxer_factory.h>
+@@ -305,6 +306,32 @@ Status ValidateParams(const PackagingParams& packaging_params,
+                   "Stream descriptors cannot be empty.");
+   }
+ 
++  if (packaging_params.hls_params.pdt_use_ingest_time ||
++      !packaging_params.hls_params.discontinuity_signal_file.empty()) {
++    const auto& hls = packaging_params.hls_params;
++    if ((hls.pdt_use_ingest_time && !hls.add_program_date_time) ||
++        hls.master_playlist_output.empty() ||
++        hls.playlist_type != HlsPlaylistType::kLive ||
++        packaging_params.chunking_params.low_latency_dash_mode ||
++        !packaging_params.chunking_params.segment_sap_aligned) {
++      return Status(error::INVALID_ARGUMENT,
++                    "Ingest PDT requires LIVE HLS, program date time, "
++                    "SAP-aligned segments and non-low-latency output.");
++    }
++    for (const auto& descriptor : stream_descriptors) {
++      if (!absl::StartsWith(descriptor.input, "udp://") ||
++          descriptor.input != stream_descriptors.front().input ||
++          descriptor.segment_template.empty() ||
++          descriptor.trick_play_factor != 0 ||
++          !descriptor.hls_iframe_playlist_name.empty() ||
++          GetOutputFormat(descriptor) != CONTAINER_MOV) {
++        return Status(error::INVALID_ARGUMENT,
++                      "Ingest PDT requires one UDP input and segmented MP4 "
++                      "outputs without trick-play or I-frame-only playlists.");
++      }
++    }
++  }
++
+   // On demand profile generates single file segment while live profile
+   // generates multiple segments specified using segment template.
+   const bool on_demand_dash_profile =
+@@ -479,6 +506,13 @@ Status CreateDemuxer(const StreamDescriptor& stream,
+   std::shared_ptr<Demuxer> demuxer = std::make_shared<Demuxer>(stream.input);
+   demuxer->set_dump_stream_info(packaging_params.test_params.dump_stream_info);
+   demuxer->set_input_format(stream.input_format);
++  if (packaging_params.hls_params.pdt_use_ingest_time ||
++      !packaging_params.hls_params.discontinuity_signal_file.empty()) {
++    RETURN_IF_ERROR(demuxer->EnableLivePdt(
++        absl::Seconds(std::max(
++            1.0, packaging_params.chunking_params.segment_duration_in_seconds)),
++        packaging_params.hls_params.discontinuity_signal_file));
++  }
+ 
+   if (packaging_params.decryption_params.key_provider != KeyProvider::kNone) {
+     std::unique_ptr<KeySource> decryption_key_source(

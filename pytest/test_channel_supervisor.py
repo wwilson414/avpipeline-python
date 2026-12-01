@@ -286,7 +286,9 @@ class ConfigArgumentTests(unittest.TestCase):
                 patch.object(avpipeline, "check_dependencies"), \
                 patch.object(avpipeline, "load_config",
                              return_value={"multiviewChannels": [{
-                                 "id": "ch1", "transcode_mode": "transcode"}]}), \
+                                 "id": "ch1", "transcode_mode": "transcode",
+                                 "input": {"source": "udp://127.0.0.1:5000"},
+                             }]}), \
                 patch.object(avpipeline, "get_pid", return_value=None), \
                 patch.object(avpipeline, "save_pid"), \
                 patch.object(avpipeline, "generate_url_list"), \
@@ -316,6 +318,7 @@ class ConfigArgumentTests(unittest.TestCase):
                     "id": "enabled",
                     "enabled": True,
                     "transcode_mode": "transcode",
+                    "input": {"source": "udp://127.0.0.1:5000"},
                 },
             ]
         }
@@ -331,16 +334,40 @@ class ConfigArgumentTests(unittest.TestCase):
         self.assertEqual(popen.call_args.args[0][-1], "enabled")
 
     def test_start_tasks_rejects_invalid_enabled_config_before_any_launch(self):
+        base = {"id": "ch1", "input": {"source": "udp://127.0.0.1:5000"}}
         invalid_channels = (
-            ("missing mode", {"id": "ch1"}),
-            ("invalid mode", {"id": "ch1", "transcode_mode": "unknown"}),
+            ("missing mode", dict(base)),
+            ("invalid mode", {**base, "transcode_mode": "unknown"}),
             ("invalid video encoder", {
-                "id": "ch1", "transcode_mode": "transcode",
-                "video_encoder": "hevc",
+                **base, "transcode_mode": "transcode",
+                "video": {"encoder": "hevc"},
             }),
             ("invalid audio encoder", {
+                **base, "transcode_mode": "transcode",
+                "audio": {"encoder": "vorbis"},
+            }),
+            ("legacy FFmpeg UDP FIFO", {
+                **base, "transcode_mode": "transcode",
+                "ffmpeg_udp_fifo_size": 65536,
+            }),
+            ("invalid video bitrate", {
+                **base, "transcode_mode": "transcode",
+                "video": {"average_bitrate": 0},
+            }),
+            ("duplicate FFmpeg UDP FIFO", {
                 "id": "ch1", "transcode_mode": "transcode",
-                "audio_encoder": "vorbis",
+                "input": {"source": "udp://127.0.0.1:5000?fifo_size=1&fifo_size=2"},
+            }),
+            ("legacy flat source", {
+                "id": "ch1", "transcode_mode": "transcode",
+                "source": "udp://127.0.0.1:5000",
+            }),
+            ("malformed video group", {
+                **base, "transcode_mode": "transcode", "video": None,
+            }),
+            ("invalid audio selection", {
+                **base, "transcode_mode": "passthrough",
+                "audio": {"discard_first_audio": None},
             }),
         )
         for label, channel in invalid_channels:
@@ -357,10 +384,12 @@ class ConfigArgumentTests(unittest.TestCase):
     def test_start_tasks_later_invalid_enabled_channel_prevents_all_launches(self):
         config = {
             "multiviewChannels": [
-                {"id": "valid", "transcode_mode": "transcode"},
+                {"id": "valid", "transcode_mode": "transcode",
+                 "input": {"source": "udp://127.0.0.1:5000"}},
                 {
                     "id": "invalid", "transcode_mode": "transcode",
-                    "audio_encoder": "vorbis",
+                    "input": {"source": "udp://127.0.0.1:5001"},
+                    "audio": {"encoder": "vorbis"},
                 },
             ]
         }
@@ -376,12 +405,14 @@ class ConfigArgumentTests(unittest.TestCase):
         manager_process = type("ManagerProcess", (), {"pid": 4321})()
         config = {
             "multiviewChannels": [
-                {"id": "transcode", "transcode_mode": "transcode"},
+                {"id": "transcode", "transcode_mode": "transcode",
+                 "input": {"source": "udp://127.0.0.1:5000"}},
                 {
                     "id": "passthrough",
                     "transcode_mode": "passthrough",
-                    "video_encoder": "hevc",
-                    "audio_encoder": "vorbis",
+                    "input": {"source": "udp://127.0.0.1:5001"},
+                    "video": {"encoder": "hevc"},
+                    "audio": {"encoder": "vorbis"},
                 },
             ]
         }
@@ -572,6 +603,7 @@ class ChannelSupervisorTests(unittest.TestCase):
             "progress=continue",
         ))
 
+        self.supervisor.step(now=0)
         self.supervisor._forward_ffmpeg_logs(io.StringIO(lines), True)
         output = self.output.getvalue()
 
@@ -590,7 +622,35 @@ class ChannelSupervisorTests(unittest.TestCase):
             "[DEBUG] test ffmpeg: frame=1163 out_time=00:00:38.805433 "
             "drop_frames=212 dup_frames=0 speed=0.97x",
             output)
-        self.assertTrue(self.supervisor.timestamp_discontinuity_detected.is_set())
+        self.assertFalse(self.supervisor.timestamp_discontinuity_detected.is_set())
+        self.supervisor.step(now=1)
+        self.assertEqual(
+            [event[:2] for event in self.events],
+            [("start", "packager"), ("start", "ffmpeg")])
+
+    def test_ffmpeg_dts_warnings_are_summarized_without_progress(self):
+        first_warning = "Non-monotonic DTS; previous: -10, current: -20"
+        repeated_warning = "Non-monotonic DTS; previous: -9, current: -21"
+        snapshots = []
+        output = self.output
+
+        class LogStream(io.StringIO):
+            def __iter__(self):
+                yield first_warning
+                yield repeated_warning
+                snapshots.append(output.getvalue())
+
+        with patch.object(avpipeline.time, "monotonic", side_effect=(
+                0, avpipeline.FFMPEG_PROGRESS_INTERVAL_SEC)):
+            self.supervisor._forward_ffmpeg_logs(LogStream(), False)
+
+        self.assertEqual(len(snapshots), 1)
+        self.assertIn(
+            "[WARNING] test ffmpeg: suppressed 1 repeated Non-monotonic DTS "
+            "warnings; latest previous=-9 current=-21",
+            snapshots[0])
+        self.assertNotIn(repeated_warning, output.getvalue())
+        self.assertFalse(self.supervisor.timestamp_discontinuity_detected.is_set())
 
     def test_ffmpeg_exit_is_reaped_and_restarted_after_bounded_backoff(self):
         self.supervisor.step(now=0)
@@ -626,7 +686,9 @@ class ChannelSupervisorTests(unittest.TestCase):
             "localMulticastAddr": "192.0.2.25",
             "multiviewChannels": [{
                 "id": "test",
-                "source": "udp://@239.1.1.1:5000?mode=listen&localaddr=192.0.2.9",
+                "input": {
+                    "source": "udp://@239.1.1.1:5000?buffer_size=65536&localaddr=192.0.2.9",
+                },
                 "transcode_mode": "passthrough",
             }],
         }
@@ -663,7 +725,7 @@ class ChannelSupervisorTests(unittest.TestCase):
         source_info = source_inputs[0]
         self.assertEqual(
             source_info["source"],
-            config["multiviewChannels"][0]["source"],
+            config["multiviewChannels"][0]["input"]["source"],
         )
         self.assertEqual(
             source_info["topology"],
@@ -729,19 +791,22 @@ class ChannelSupervisorTests(unittest.TestCase):
 
         with patch.object(avpipeline, "JSON_FILE", config_path), \
                 patch.object(avpipeline, "LOG_DIR", self.directory.name), \
-                patch.object(avpipeline, "check_packager_discontinuity_support"), \
+                patch.object(avpipeline.subprocess, "run") as run, \
                 patch.object(avpipeline, "InputRecovery", RecoveryAdapter), \
                 patch.object(avpipeline.time, "sleep", side_effect=stop_loop):
             avpipeline.run_manager_loop(channel["id"])
+        run.assert_not_called()
         return events
 
     def test_manager_passthrough_uses_direct_shaka_only_despite_encoder_settings(self):
         events = self._run_manager_with_topology({
-            "id": "test", "source": "udp://@239.1.1.1:5000",
+            "id": "test", "input": {
+                "source": "udp://@239.1.1.1:5000?buffer_size=65536&localaddr=192.0.2.9",
+            },
             "transcode_mode": "passthrough",
-            "video_encoder": {"opaque": "invalid"},
-            "audio_encoder": ["opaque", "invalid"],
-            "packagerUdpPort": 1234,
+            "video": {"encoder": {"opaque": "invalid"}},
+            "audio": {"encoder": ["opaque", "invalid"]},
+            "packager": {"udp_port": 1234},
         })
 
         self.assertEqual([event[0] for event in events],
@@ -750,33 +815,39 @@ class ChannelSupervisorTests(unittest.TestCase):
         self.assertEqual(tuple(commands), ("shaka",))
         descriptors = [arg for arg in commands["shaka"] if arg.startswith("in=")]
         self.assertEqual(len(descriptors), 3)
-        self.assertTrue(all("in=udp://239.1.1.1:5000?reuse=1," in arg
-                            for arg in descriptors))
+        for descriptor in descriptors:
+            source = urlsplit(descriptor.split(",", 1)[0].removeprefix("in="))
+            self.assertEqual((source.scheme, source.netloc),
+                             ("udp", "239.1.1.1:5000"))
+            self.assertCountEqual(
+                parse_qsl(source.query),
+                [("buffer_size", "65536"), ("reuse", "1"),
+                 ("interface", "192.0.2.25")])
         self.assertFalse(any("127.0.0.1" in arg for arg in descriptors))
 
     def test_manager_transcode_defaults_encoders_and_builds_loopback_commands(self):
         events = self._run_manager_with_topology({
-            "id": "test", "source": "udp://@239.1.1.1:5000",
+            "id": "test", "input": {"source": "udp://@239.1.1.1:5000"},
             "transcode_mode": "transcode",
-            "video_average_bitrate": 8000000,
-            "video_gop_size": 60, "video_keyint_min": 45,
-            "packagerUdpPort": 1234,
+            "video": {"average_bitrate": 20000000, "gop_size": 60,
+                      "keyint_min": 45},
+            "packager": {"udp_port": 1234},
         })
 
         self.assertEqual([event[0] for event in events],
                          ["topology", "configured", "launch"])
         commands = events[-1][1]
         self.assertEqual(tuple(commands), ("shaka", "ffmpeg"))
-        self.assertIn("--hls_discontinuity_signal_file", commands["shaka"])
         ffmpeg = commands["ffmpeg"]
         self.assertEqual(ffmpeg[ffmpeg.index("-c:v") + 1], "libx264")
         self.assertEqual(ffmpeg[ffmpeg.index("-c:a") + 1], "aac")
-        self.assertEqual(ffmpeg[ffmpeg.index("-b:v") + 1], "8000000")
+        self.assertEqual(ffmpeg[ffmpeg.index("-b:v") + 1], "20000000")
         self.assertEqual(ffmpeg[ffmpeg.index("-g:v") + 1], "60")
         self.assertEqual(ffmpeg[ffmpeg.index("-keyint_min:v") + 1], "45")
         self.assertEqual(
             ffmpeg[ffmpeg.index("-i") + 1],
-            "udp://@239.1.1.1:5000?localaddr=192.0.2.25")
+            "udp://@239.1.1.1:5000?localaddr=192.0.2.25"
+            "&pkt_size=1316&overrun_nonfatal=1&fifo_size=132979")
         self.assertNotIn("pipe:0", ffmpeg)
         mapped = [ffmpeg[index + 1] for index, value in enumerate(ffmpeg[:-1])
                   if value == "-map"]
@@ -785,20 +856,66 @@ class ChannelSupervisorTests(unittest.TestCase):
         self.assertEqual(len(descriptors), 3)
         self.assertTrue(all("in=udp://127.0.0.1:1234," in arg
                             for arg in descriptors))
-        self.assertEqual(ffmpeg[-1], "udp://127.0.0.1:1234")
+        self.assertEqual(ffmpeg[-1], "udp://127.0.0.1:1234?pkt_size=1316")
+
+    def test_manager_applies_grouped_settings_to_both_workers(self):
+        events = self._run_manager_with_topology({
+            "id": "test", "transcode_mode": "transcode",
+            "input": {"source": "udp://@239.1.1.1:5000"},
+            "video": {
+                "encoder": "libx265", "average_bitrate": 20000000,
+                "gop_size": 48, "keyint_min": 24,
+                "debug_ffmpeg_timestamps": True,
+            },
+            "audio": {"encoder": "opus", "discard_first_audio": True},
+            "packager": {
+                "segment_duration": 6, "live_window_size": 12,
+                "preserved_segments_outside_live_window": 9, "udp_port": 2345,
+            },
+        })
+
+        commands = events[-1][1]
+        ffmpeg = commands["ffmpeg"]
+        for option, expected in (
+                ("-c:v", "libx265"), ("-c:a", "opus"),
+                ("-b:v", "20000000"), ("-g:v", "48"),
+                ("-keyint_min:v", "24"), ("-progress", "pipe:2")):
+            self.assertEqual(ffmpeg[ffmpeg.index(option) + 1], expected)
+        self.assertIn("fifo_size=132979", ffmpeg[ffmpeg.index("-i") + 1])
+        self.assertEqual(
+            [ffmpeg[index + 1] for index, value in enumerate(ffmpeg[:-1])
+             if value == "-map"],
+            ["0:i:257", "0:i:259"],
+        )
+        self.assertEqual(ffmpeg[-1], "udp://127.0.0.1:2345?pkt_size=1316")
+
+        shaka = commands["shaka"]
+        for option, expected in (
+                ("--segment_duration", "6"),
+                ("--time_shift_buffer_depth", "72"),
+                ("--preserved_segments_outside_live_window", "9")):
+            self.assertEqual(shaka[shaka.index(option) + 1], expected)
+        descriptors = [arg for arg in shaka if arg.startswith("in=")]
+        self.assertEqual(len(descriptors), 2)
+        self.assertIn("in=udp://127.0.0.1:2345,stream=1", descriptors[1])
+        self.assertIn("hls_name=audio-2", descriptors[1])
 
     def test_manager_shared_audio_selection_in_both_modes(self):
         for mode in ("transcode", "passthrough"):
             for option in (None, False, True):
                 with self.subTest(mode=mode, discard_first_audio=option):
                     channel = {
-                        "id": "test", "source": "udp://@239.1.1.1:5000",
-                        "transcode_mode": mode, "packagerUdpPort": 1234,
+                        "id": "test", "input": {"source": "udp://@239.1.1.1:5000"},
+                        "transcode_mode": mode, "packager": {"udp_port": 1234},
                     }
                     if option is not None:
-                        channel["discard_first_audio"] = option
+                        channel["audio"] = {"discard_first_audio": option}
                     events = self._run_manager_with_topology(channel)
                     commands = events[-1][1]
+                    self.assertEqual(commands["shaka"][-2:], [
+                        "--mpd_output",
+                        os.path.join(self.directory.name, "test", "test.mpd"),
+                    ])
                     expected = ["0:i:257", "0:i:259"] if option else [
                         "0:i:257", "0:i:258", "0:i:259"]
 
@@ -836,19 +953,19 @@ class ChannelSupervisorTests(unittest.TestCase):
                             for arg in audio_descriptors))
 
     def test_manager_rejects_invalid_mode_and_encoders_before_startup(self):
-        channel = {"id": "test", "source": "udp://239.1.1.1:5000"}
+        channel = {"id": "test", "input": {"source": "udp://239.1.1.1:5000"}}
         invalid_channels = [
             ("missing mode", dict(channel)),
             ("invalid mode", {**channel, "transcode_mode": "invalid"}),
         ]
-        for encoder_key in ("video_encoder", "audio_encoder"):
+        for section in ("video", "audio"):
             unsupported_name = (
-                "hevc" if encoder_key == "video_encoder" else "vorbis")
+                "hevc" if section == "video" else "vorbis")
             for value in (None, "", "   ", "NoNe", "copy", unsupported_name):
                 invalid_channels.append((
-                    f"{encoder_key}={value!r}",
+                    f"{section}.encoder={value!r}",
                     {**channel, "transcode_mode": "transcode",
-                     encoder_key: value},
+                     section: {"encoder": value}},
                 ))
 
         config_path = os.path.join(self.directory.name, "mvc.json")
@@ -879,9 +996,9 @@ class ChannelSupervisorTests(unittest.TestCase):
                 config = {
                     "baseDir": self.directory.name,
                     "multiviewChannels": [{
-                        "id": "test", "source": "udp://239.1.1.1:5000",
+                        "id": "test", "input": {"source": "udp://239.1.1.1:5000"},
                         "transcode_mode": "passthrough",
-                        "discard_first_audio": value,
+                        "audio": {"discard_first_audio": value},
                     }],
                 }
                 config_path = os.path.join(self.directory.name, "mvc.json")
@@ -889,7 +1006,8 @@ class ChannelSupervisorTests(unittest.TestCase):
                     json.dump(config, config_file)
 
                 with patch.object(avpipeline, "JSON_FILE", config_path), \
-                        patch.object(avpipeline, "InputRecovery") as recovery:
+                        patch.object(avpipeline, "InputRecovery") as recovery, \
+                        self.assertRaises(SystemExit):
                     avpipeline.run_manager_loop("test")
 
                 recovery.assert_not_called()
@@ -902,8 +1020,8 @@ class ChannelSupervisorTests(unittest.TestCase):
 
     def test_source_input_preserves_shaka_source_and_normalizes_ffmpeg_source(self):
         source = (
-            "udp://@239.1.1.1:5000?mode=listen&localaddr=192.0.2.9"
-            "&token=a%2Fb"
+            "udp://@239.1.1.1:5000?buffer_size=65536&localaddr=192.0.2.9"
+            "&timeout=1000000"
         )
         source_info = avpipeline.source_input(source, "192.0.2.25")
 
@@ -915,7 +1033,7 @@ class ChannelSupervisorTests(unittest.TestCase):
 
     def test_multicast_source_input_keeps_tsduck_local_address_option(self):
         source_info = avpipeline.source_input(
-            "udp://@239.1.1.1:5000?mode=listen&localaddr=192.0.2.9",
+            "udp://@239.1.1.1:5000?buffer_size=65536&localaddr=192.0.2.9",
             "192.0.2.25",
         )
 
@@ -938,7 +1056,7 @@ class ChannelSupervisorTests(unittest.TestCase):
                 self.assertEqual(source_info["source"], source)
 
     def test_ffmpeg_transcode_command_uses_normalized_consumer_source(self):
-        source = "udp://@239.1.1.1:5000?mode=listen&localaddr=192.0.2.9"
+        source = "udp://@239.1.1.1:5000?buffer_size=65536&localaddr=192.0.2.9"
         source_info = avpipeline.source_input(source, "192.0.2.25")
         video = type("Video", (), {"pid": 256})()
         topology = type("Topology", (), {"video": video, "audio": ()})()
@@ -948,14 +1066,17 @@ class ChannelSupervisorTests(unittest.TestCase):
             avpipeline.select_audio_streams(topology), 1234
         )
 
-        self.assertEqual(command[command.index("-i") + 1], source_info["ffmpeg"])
+        self.assertEqual(
+            command[command.index("-i") + 1],
+            source_info["ffmpeg"]
+            + "&pkt_size=1316&overrun_nonfatal=1&fifo_size=65536")
         self.assertNotEqual(source_info["ffmpeg"], source)
 
     def test_multicast_source_normalization_sets_authoritative_localaddr(self):
         normalize = getattr(avpipeline, "normalize_source_url", None)
         self.assertTrue(callable(normalize),
                         "multicast input needs a shared source-normalization seam")
-        source = ("udp://@239.1.1.1:5000?mode=listen&localaddr=192.0.2.9"
+        source = ("udp://@239.1.1.1:5000?buffer_size=65536&localaddr=192.0.2.9"
                   "&ttl=4&empty=")
         normalized = normalize(source, "192.0.2.25")
 
@@ -966,7 +1087,7 @@ class ChannelSupervisorTests(unittest.TestCase):
         self.assertEqual([value for key, value in query if key == "localaddr"],
                          ["192.0.2.25"])
         self.assertEqual([(key, value) for key, value in query if key != "localaddr"],
-                         [("mode", "listen"), ("ttl", "4"), ("empty", "")])
+                         [("buffer_size", "65536"), ("ttl", "4"), ("empty", "")])
 
     def test_non_multicast_sources_need_no_local_multicast_address(self):
         normalize = getattr(avpipeline, "normalize_source_url", None)
@@ -975,7 +1096,7 @@ class ChannelSupervisorTests(unittest.TestCase):
         sources = (
             "udp://@192.0.2.10:5000?reuse=1",
             "file:///tmp/input.ts",
-            "239.1.1.1:5000?mode=listen",
+            "239.1.1.1:5000?buffer_size=65536",
         )
         for source in sources:
             with self.subTest(source=source):
@@ -1209,7 +1330,7 @@ class ChannelSupervisorTests(unittest.TestCase):
             {process.pid for _, _, process in process_records})
         self.assertTrue(monitors[0].closed)
 
-    def test_timestamp_discontinuity_restarts_ffmpeg_and_signals_live_shaka(self):
+    def test_timestamp_discontinuity_restarts_ffmpeg_with_shaka_running(self):
         topology = ("stable-topology",)
         monitors = []
         ffmpeg_commands = []
@@ -1234,8 +1355,6 @@ class ChannelSupervisorTests(unittest.TestCase):
                         "packager",
                         "in=udp://127.0.0.1:12000,stream=video,"
                         f"init_segment={init_segment}",
-                        "--hls_discontinuity_signal_file",
-                        os.path.join(output_dir, "test_hls_discontinuity.signal"),
                     ],
                     "ffmpeg": [
                         "ffmpeg", str(current_topology), "-f", "mpegts",
@@ -1286,13 +1405,11 @@ class ChannelSupervisorTests(unittest.TestCase):
                 self.assertIn(
                     ("-mpegts_flags", "+initial_discontinuity"),
                     list(zip(ffmpeg_commands[-1], ffmpeg_commands[-1][1:])))
-                signal_path = first_supervisor.commands["shaka"][-1]
-                with open(signal_path, encoding="ascii") as signal_file:
-                    self.assertTrue(signal_file.read().strip())
+                self.assertEqual(os.listdir(output_dir), [])
                 self.assertEqual(len(monitors), 1)
                 self.assertFalse(monitors[0].closed)
                 self.assertIn(
-                    "timestamp discontinuity; signaling Shaka and restarting FFmpeg only",
+                    "timestamp discontinuity; restarting FFmpeg only",
                     self.output.getvalue())
             finally:
                 recovery.close()
@@ -1670,24 +1787,6 @@ class ChannelSupervisorTests(unittest.TestCase):
         run.assert_called_once_with(
             ["/usr/bin/packager", "--version"],
             capture_output=True, text=True, timeout=15)
-
-    def test_packager_discontinuity_support_requires_signal_flag(self):
-        help_result = subprocess.CompletedProcess(
-            ["packager", "--help"], 1,
-            stdout="--hls_discontinuity_signal_file path\n", stderr="")
-        with patch("avpipeline.shutil.which", return_value="/usr/bin/packager"), \
-                patch("avpipeline.subprocess.run", return_value=help_result) as run:
-            avpipeline.check_packager_discontinuity_support()
-        run.assert_called_once_with(
-            ["/usr/bin/packager", "--help"],
-            capture_output=True, text=True, timeout=15)
-
-        unsupported = subprocess.CompletedProcess(
-            ["packager", "--help"], 0, stdout="standard Shaka help\n", stderr="")
-        with patch("avpipeline.shutil.which", return_value="/usr/bin/packager"), \
-                patch("avpipeline.subprocess.run", return_value=unsupported), \
-        self.assertRaisesRegex(RuntimeError, "lacks runtime HLS discontinuity"):
-            avpipeline.check_packager_discontinuity_support()
 
     def test_packager_version_accepts_build_suffix(self):
         result = subprocess.CompletedProcess(
