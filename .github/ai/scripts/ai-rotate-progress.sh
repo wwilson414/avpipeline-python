@@ -3,7 +3,7 @@
 # single running archive. Idempotent: re-running after a crash does not
 # duplicate archived events (compared by full event text, not by title).
 # Location: <repo>/.github/ai/scripts/ai-rotate-progress.sh
-# Usage: ai-rotate-progress.sh [keep=20]   (run inside the orchestrator lock)
+# Usage: ai-rotate-progress.sh [keep=20]   (run while `ai-lock.sh hold` is active)
 #
 # Archive order: newest first, same as progress.md. Displaced events are
 # inserted right after the archive header, above older archived events.
@@ -96,7 +96,12 @@ kept, displaced = events[:keep], events[keep:]
 #    in the same minute are never confused with each other.
 arch_text = read(archive) if os.path.exists(archive) else ""
 arch_head, arch_events, _ = split_events(arch_text)
-if not arch_events:
+if legacy_pat.search(arch_text):
+    raise SystemExit(
+        "progress-archive.md contains legacy dated bullet events; migrate the archive first"
+    )
+if (not arch_events and arch_text.strip()
+        and "## YYYY-MM-DD HH:MM - <title>" not in arch_text):
     raise SystemExit(
         "progress-archive.md has no canonical progress events; "
         "migrate the archive before rotating"
@@ -106,13 +111,13 @@ new = [e for e in displaced if e.strip() not in seen]
 if new:
     merged = new + arch_events
     merged.sort(key=lambda event: stamp_pat.match(event).group(1), reverse=True)
-    atomic_write(archive, arch_head + "".join(merged))
+    atomic_write(archive, (arch_head + "".join(merged)).rstrip("\n") + "\n")
 
 # 2) atomically rewrite progress.md (only after the archive is safely written)
-atomic_write(
-    progress,
-    head + "".join(kept).rstrip("\n") + "\n\n" + footer
-)
+current = head + "".join(kept).rstrip("\n")
+if footer:
+    current += "\n\n" + footer.strip("\n")
+atomic_write(progress, current.rstrip("\n") + "\n")
 
 print(f"rotated: kept {len(kept)}, archived {len(new)} "
       f"(skipped {len(displaced) - len(new)} duplicates) -> {archive}")

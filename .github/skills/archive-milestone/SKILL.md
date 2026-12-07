@@ -11,14 +11,15 @@ Both archives are **newest first**: new content goes at the top, never at the en
 Scope: only the `### Active M<N>: <name>` section is archived. Never move or edit
 `## Superseded Historical Work` or `## Deferred Future Work`; they stay in `tasks.md`.
 
-1. Acquire the lock. Abort if it fails.
+1. Start the lock holder as an attached async command. Retain its shell session ID
+   and abort if the lock is not acquired.
 
    ```bash
-   .github/ai/scripts/ai-lock.sh acquire orchestrator
+   .github/ai/scripts/ai-lock.sh hold orchestrator
    ```
 
 2. Verify every task of the milestone is `done`. If any is `pending`, `in-progress`, `review`,
-   or `blocked`, release the lock and stop.
+   or `blocked`, stop the exact lock-holder session and stop.
 
 3. **Crash check.** Search `.github/ai/archive/tasks-archive.md` for `## Archived M<N>:`.
    - Found: a previous run already archived it. Compare it with the section in `tasks.md`;
@@ -57,12 +58,13 @@ Scope: only the `### Active M<N>: <name>` section is archived. Never move or edi
    - Leave the `archive.*` pointers unchanged; they are fixed by the schema.
    - Do not write the deprecated top-level `retry_count`.
 
-8. Validate, then release:
+8. Validate, then stop the exact lock-holder session:
 
    ```bash
-   .github/ai/scripts/ai-validate.sh && .github/ai/scripts/ai-validate-tasks.sh && .github/ai/scripts/ai-lock.sh release orchestrator
+   .github/ai/scripts/ai-validate.sh && .github/ai/scripts/ai-validate-tasks.sh
    ```
 
-   If validation fails, fix the problem and re-run it. The lock is not released while validation
-   fails. Do not release it on a failing state without telling the user. If the lock times out
-   (TTL 900 s), re-acquire it before continuing.
+   If validation fails, fix the problem and re-run it while the same holder remains active.
+   Stop that exact session after validation succeeds. Do not start a second holder to renew or
+   replace it. If the holder exits or crashes, the kernel releases the lock; reacquire it and
+   re-read the records before continuing.

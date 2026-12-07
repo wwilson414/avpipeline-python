@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Validate .github/ai/tasks.md: table structure, dependency graph, and
+# Validate .github/ai/tasks.md: task structure, dependency graph, and
 # consistency with task-state.json (current_task is authoritative for status).
 #
 # Section kinds are decided by the heading prefix:
@@ -108,6 +108,71 @@ def parse_tables(src):
         i += 1
     return out
 
+def heading_tasks(src, report_errors=True):
+    """Parse heading-style tasks, including their acceptance checkboxes."""
+    lines = src.splitlines()
+    result = []
+    for i, line in enumerate(lines):
+        match = re.match(r"^###\s+\[([^\]]*)\]\s+(\S+)\s*:\s*(.*)$", line)
+        if not match:
+            if report_errors and re.match(r"^###\s+\[.*\]\s+TASK-", line):
+                err(f"{PATH}:{i + 1}: malformed task heading")
+            continue
+        checked, tid, title = match.groups()
+        end = next((j for j in range(i + 1, len(lines))
+                    if re.match(r"^#{1,3}\s+", lines[j])), len(lines))
+        block = lines[i + 1:end]
+        fields = {}
+        criteria = []
+        in_criteria = False
+        for item in block:
+            field = re.match(r"^-\s+\*\*([^*]+)\*\*:\s*(.*)$", item)
+            if field:
+                name, value = field.groups()
+                if name in fields and report_errors:
+                    err(f"{PATH}:{i + 1}: {tid}: duplicate {name} field")
+                fields[name] = value.replace("`", "").strip()
+                in_criteria = name == "Acceptance Criteria"
+            elif in_criteria:
+                criterion = re.match(r"^\s+-\s+\[([ xX])\]\s+(\S.*)$", item)
+                if criterion:
+                    criteria.append((criterion.group(1), criterion.group(2)))
+                elif report_errors and re.match(r"^\s+-\s+", item):
+                    err(f"{PATH}:{i + 1}: {tid}: invalid acceptance criterion '{item.strip()}'")
+        status = {"todo": "pending", "in-review": "review"}.get(
+            fields.get("Status"), fields.get("Status"))
+        priority = {"high": "P0", "medium": "P1", "low": "P2"}.get(
+            fields.get("Priority", "").lower(), fields.get("Priority"))
+        row = {
+            "ID": tid, "Task": title, "Executor": fields.get("Assigned Role", "").lower(),
+            "Priority": priority, "Status": status,
+            "Depends On": fields.get("Depends On", ""),
+            "Acceptance Gate": "; ".join(value for _, value in criteria),
+        }
+        if report_errors:
+            if checked not in (" ", "x", "X"):
+                err(f"{PATH}:{i + 1}: {tid}: invalid task checkbox '[{checked}]'")
+            if not TASK_ID.fullmatch(tid):
+                err(f"{PATH}:{i + 1}: invalid task ID '{tid}'")
+            if not title:
+                err(f"{PATH}:{i + 1}: {tid}: task title must not be empty")
+            if status not in STATUS:
+                err(f"{PATH}:{i + 1}: {tid}: invalid status '{fields.get('Status')}'")
+            if priority not in PRIO:
+                err(f"{PATH}:{i + 1}: {tid}: invalid priority '{fields.get('Priority')}'")
+            if row["Executor"] not in EXEC:
+                err(f"{PATH}:{i + 1}: {tid}: invalid executor '{row['Executor']}'")
+            if not fields.get("Depends On"):
+                err(f"{PATH}:{i + 1}: {tid}: missing or empty Depends On field")
+            if not criteria:
+                err(f"{PATH}:{i + 1}: {tid}: no acceptance criteria found")
+            if (checked.lower() == "x") != (status == "done"):
+                err(f"{PATH}:{i + 1}: {tid}: task checkbox and done status disagree")
+            if status == "done" and any(mark == " " for mark, _ in criteria):
+                err(f"{PATH}:{i + 1}: {tid}: done task has unchecked acceptance criteria")
+        result.append((i + 1, row))
+    return result
+
 def active_rows(src):
     res = {}
     for heading, header, rows in parse_tables(src):
@@ -117,6 +182,8 @@ def active_rows(src):
             if len(cells) == len(header):
                 row = dict(zip(header, cells))
                 res[row.get("ID", cells[0])] = row
+    for _, row in heading_tasks(src, report_errors=False):
+        res[row["ID"]] = row
     return res
 
 # ---- parse tasks
@@ -163,6 +230,13 @@ for heading, header, rows in parse_tables(text):
             err(f"{PATH}:{ln}: {tid}: invalid status '{row['Status']}'")
         if row["Priority"] not in PRIO:
             err(f"{PATH}:{ln}: {tid}: invalid priority '{row['Priority']}'")
+        tasks[tid] = row
+
+for ln, row in heading_tasks(text):
+    tid = row["ID"]
+    if tid in tasks or tid in inactive:
+        err(f"{PATH}:{ln}: duplicate task ID {tid}")
+    else:
         tasks[tid] = row
 
 # ---- dependencies
@@ -250,7 +324,7 @@ if isinstance(state, dict):
     elif isinstance(cur, dict):
         cid = cur.get("id")
         if cid not in tasks:
-            err(f"current_task {cid} not found in tasks.md active tables")
+            err(f"current_task {cid} not found in tasks.md")
         else:
             row = tasks[cid]
             if row["Status"] != cur.get("status"):

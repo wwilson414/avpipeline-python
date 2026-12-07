@@ -4,6 +4,12 @@ applyTo: ".github/ai/**/*.md"
 
 # AI Workflow Document Rules
 
+## Ownership
+
+- Only `Orchestrator` may create or modify `tasks.md`, `task-state.json`, `handoff.md`, `progress.md`, and the task and progress archives, including task definitions and acceptance criteria.
+- Other agents propose changes and report results to `Orchestrator`; they do not edit these records.
+- `Orchestrator` keeps an attached `ai-lock.sh hold orchestrator` process alive while editing and validating records. Stop that exact lock-holder session afterward. The kernel releases its `flock` on process exit or crash; no TTL-based takeover is used. This serializes concurrent Orchestrator writes in the same worktree, does not authorize other agents, and does not synchronize separate worktrees.
+
 ## Markdown
 
 - Use hierarchical ATX headings. Put a blank line around headings, lists, tables, blockquotes, and fenced code blocks.

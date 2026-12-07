@@ -10,11 +10,12 @@ Do not rely on chat history for project state. Always read task-state.json and h
 3. Strict File Access
 Read Access: You may read any file in the codebase.
 Write Access:
-Only Orchestrator can modify decisions.md and task-state.json.
+Only Orchestrator can create or modify decisions.md, tasks.md, task-state.json, handoff.md, progress.md, and the task and progress archives.
+Orchestrator holds an attached per-worktree `ai-lock.sh hold` process during record edits; the kernel releases `flock` when its process exits or crashes. This serializes concurrent Orchestrator writes; it does not authorize other roles or synchronize separate worktrees.
 Only Planner can modify plan.md.
-Only Decomposer can modify tasks.md.
+Decomposer proposes task definitions and acceptance criteria to Orchestrator; it does not edit task records.
 Only Coder can modify src/.
 Only Tester can run tests and modify tests/.
 4. Communication Protocol
-All inter-agent communication must go through .github/ai/handoff.md using the structured handoff template.
+Agents report results and blockers to Orchestrator. Only Orchestrator records inter-agent handoffs in .github/ai/handoff.md using the structured handoff template.
 Never hallucinate states. If a blocker is found, escalate to Orchestrator immediately.
