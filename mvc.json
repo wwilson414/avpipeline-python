@@ -8,6 +8,7 @@
             "enabled": true,
             "transcode_mode": "transcode",
             "input": {
+                "mode": "multicast",
                 "source": "udp://@239.1.1.1:5000"
             },
             "video": {

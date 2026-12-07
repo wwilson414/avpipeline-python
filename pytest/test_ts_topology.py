@@ -1,6 +1,7 @@
 import io
 import multiprocessing
 import os
+import select
 import signal
 import socket
 import sys
@@ -9,12 +10,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from avpipeline import InputRecovery
 import ts_topology
 from ts_topology import (
-    ElementaryStream, Topology, TopologyError, TopologyMonitor,
+    ElementaryStream, Topology, TopologyError, TopologyMonitor, UnicastTopologyMonitor,
     TopologyUnavailableError, describe_topology_change,
     discover_topology, parse_topology_xml, select_audio_streams,
 )
@@ -61,7 +63,422 @@ def _nonreturning_probe_worker(plugin, args, xml_path, connection):
     threading.Event().wait()
 
 
+def _crashed_unicast_cleanup(connection, directory):
+    tempfile.tempdir = directory
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        input_port = reservation.getsockname()[1]
+    pat = _section(0, bytes.fromhex("0001c10000"), bytes.fromhex("0001e100"))
+    pmt = _section(2, bytes.fromhex("0001c10000e101f000"),
+                   bytes.fromhex("1be101f000"))
+    stopped = threading.Event()
+
+    def send():
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            counter = 0
+            while not stopped.wait(0.02):
+                sender.sendto(_packet(0, pat, counter) +
+                              _packet(0x100, pmt, counter),
+                              ("127.0.0.1", input_port))
+                counter = (counter + 1) & 15
+
+    monitor = UnicastTopologyMonitor(
+        "ip", [str(input_port), "--no-reuse-port"], forward_port=12345)
+    connection.send(("worker", monitor._process.pid))
+    thread = threading.Thread(target=send, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    event = None
+    while time.monotonic() < deadline:
+        event = monitor.poll()
+        if event is not None:
+            break
+        time.sleep(0.01)
+    if event is None or event.topology is None or event.error is not None:
+        raise RuntimeError("unicast worker did not discover topology")
+    time.sleep(0.03)
+    monitor._process.kill()
+    monitor._process.join(2)
+    stopped.set()
+    thread.join(1)
+    if monitor._process.is_alive():
+        raise RuntimeError("killed unicast worker did not exit")
+    connection.send(("reaped", None))
+    event = monitor.poll()
+    if event is None or not isinstance(event.error, TopologyUnavailableError):
+        raise RuntimeError("unicast worker exit was not reported")
+    monitor.close()
+    connection.send(("closed", None))
+    connection.close()
+
+
+class _SteppedStopEvent:
+    def __init__(self, steps):
+        self.steps = steps
+        self.completed = 0
+
+    def is_set(self):
+        return self.completed >= self.steps
+
+    def wait(self, _interval):
+        self.completed += 1
+
+
 class TopologyTests(unittest.TestCase):
+    def test_audio_collision_warning_cache_is_bounded_and_deduplicates_retained_keys(self):
+        cache = ts_topology._AUDIO_LABEL_COLLISION_WARNED
+        previous = cache.copy()
+        cache.clear()
+        try:
+            with patch.object(ts_topology._LOG, "warning") as warning:
+                ts_topology._warn_audio_label_collision("retained", (1, 2))
+                ts_topology._warn_audio_label_collision("retained", (1, 2))
+                self.assertEqual(warning.call_count, 1)
+
+                for index in range(ts_topology._AUDIO_LABEL_COLLISION_WARNED_MAX):
+                    ts_topology._warn_audio_label_collision(
+                        f"churn-{index}", (1, 2))
+                self.assertLessEqual(
+                    len(cache), ts_topology._AUDIO_LABEL_COLLISION_WARNED_MAX)
+                self.assertNotIn(("retained", (1, 2)), cache)
+
+                ts_topology._warn_audio_label_collision("retained", (1, 2))
+                ts_topology._warn_audio_label_collision("retained", (1, 2))
+                self.assertEqual(
+                    warning.call_count,
+                    ts_topology._AUDIO_LABEL_COLLISION_WARNED_MAX + 2)
+        finally:
+            cache.clear()
+            cache.update(previous)
+
+    def test_monitor_reports_stale_table_and_recovers_only_after_both_resume(self):
+        monitor = object.__new__(TopologyMonitor)
+        monitor.pat_path = "pat.xml"
+        monitor.pmt_path = "pmt.xml"
+        topology = ("unchanged topology",)
+        monitor.initial_topology = topology
+        monitor.stale_timeout = 0.1
+        monitor.poll_interval = 0.01
+        monitor._stop_event = _SteppedStopEvent(4)
+        monitor._process = Mock()
+        monitor._process.is_alive.return_value = True
+        monitor._publish = Mock()
+        monitor._read_topology = Mock(return_value=topology)
+        monitor._table_activity_handler = Mock()
+        monitor._table_activity_handler.last_activity.side_effect = [
+            {0: 0, 2: 0},
+            {0: 0.06, 2: 0.06},
+            {0: 0, 2: 0},
+            {0: 0.18, 2: 0.18},
+        ]
+
+        updates = (
+            {"pat.xml": 1, "pmt.xml": 1},
+            {"pat.xml": 2, "pmt.xml": 1},
+            {"pat.xml": 3, "pmt.xml": 1},
+            {"pat.xml": 4, "pmt.xml": 2},
+        )
+        current = [0]
+
+        def stat(path):
+            version = updates[current[0]][path]
+            if path == "pmt.xml":
+                current[0] += 1
+            return SimpleNamespace(
+                st_mtime_ns=version, st_ctime_ns=version, st_size=1)
+
+        with patch.object(ts_topology.time, "monotonic",
+                          side_effect=[0, 0.06, 0.12, 0.18]), \
+                patch.object(ts_topology.os, "stat", side_effect=stat):
+            monitor._run()
+
+        events = [call.args[0] for call in monitor._publish.call_args_list]
+        self.assertEqual(len(events), 2)
+        self.assertEqual(monitor._read_topology.call_count, 3)
+        self.assertIsInstance(events[0].error, TopologyUnavailableError)
+        self.assertEqual(str(events[0].error), "PAT/PMT updates stopped")
+        self.assertEqual(events[1].topology, topology)
+        self.assertIsNone(events[1].error)
+
+    def test_monitor_retries_transient_stat_error_and_accepts_later_tables(self):
+        monitor = object.__new__(TopologyMonitor)
+        monitor.pat_path = "pat.xml"
+        monitor.pmt_path = "pmt.xml"
+        topology = ("recovered topology",)
+        monitor.initial_topology = None
+        monitor.stale_timeout = 5
+        monitor.poll_interval = 0.01
+        monitor._stop_event = _SteppedStopEvent(2)
+        monitor._process = Mock()
+        monitor._process.is_alive.return_value = True
+        monitor._publish = Mock()
+        monitor._read_topology = Mock(return_value=topology)
+        monitor._table_activity_handler = Mock()
+        monitor._table_activity_handler.last_activity.return_value = {
+            0: 0, 2: 0,
+        }
+
+        current = [0]
+
+        def stat(path):
+            if current[0] == 0 and path == "pat.xml":
+                raise OSError("temporary stat failure")
+            version = 1 if current[0] == 0 else 2
+            if path == "pmt.xml":
+                current[0] += 1
+            return SimpleNamespace(
+                st_mtime_ns=version, st_ctime_ns=version, st_size=1)
+
+        with patch.object(ts_topology.time, "monotonic",
+                          side_effect=[0, 0, 0, 0.01, 0.02]), \
+                patch.object(ts_topology.os, "stat", side_effect=stat):
+            monitor._run()
+
+        self.assertEqual(current[0], 2)
+        self.assertEqual(monitor._read_topology.call_count, 1)
+        monitor._publish.assert_called_once()
+        self.assertEqual(monitor._publish.call_args.args[0].topology, topology)
+
+    def test_audio_descriptor_warnings_are_emitted_once_per_pid(self):
+        stream = ElementaryStream(
+            300, 0x0F, "audio", "AAC", (), (), (), None, None, 1)
+        ts_topology._AUDIO_LABEL_WARNED.discard((stream.pid, "missing"))
+        with self.assertLogs("ts_topology", level="WARNING") as logs:
+            ts_topology._normalize_audio((stream,))
+            ts_topology._normalize_audio((stream,))
+        self.assertEqual(len(logs.output), 1)
+
+    def test_monitor_retries_transient_xml_read_then_skips_unchanged_tables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = object.__new__(TopologyMonitor)
+            monitor.pat_path = str(Path(directory) / "pat.xml")
+            monitor.pmt_path = str(Path(directory) / "pmt.xml")
+            Path(monitor.pat_path).write_text("PAT")
+            Path(monitor.pmt_path).write_text("PMT")
+            monitor.initial_topology = None
+            monitor.stale_timeout = 5
+            monitor.poll_interval = 0.01
+            monitor._stop_event = threading.Event()
+            monitor._process = Mock()
+            monitor._process.is_alive.return_value = True
+            monitor._publish = Mock()
+            monitor._read_topology = Mock(
+                side_effect=[ts_topology.ET.ParseError(), ("topology",)])
+            monitor._table_activity_handler = Mock()
+            monitor._table_activity_handler.last_activity.return_value = {
+                0: time.monotonic(), 2: time.monotonic(),
+            }
+            thread = threading.Thread(target=monitor._run)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 2
+                while monitor._read_topology.call_count < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.1)
+            finally:
+                monitor._stop_event.set()
+                thread.join(1)
+            self.assertEqual(monitor._read_topology.call_count, 2)
+            self.assertEqual(monitor._publish.call_count, 1)
+
+    def test_monitor_does_not_reparse_unchanged_invalid_topology(self):
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = object.__new__(TopologyMonitor)
+            monitor.pat_path = str(Path(directory) / "pat.xml")
+            monitor.pmt_path = str(Path(directory) / "pmt.xml")
+            Path(monitor.pat_path).write_text("PAT")
+            Path(monitor.pmt_path).write_text("PMT")
+            monitor.initial_topology = None
+            monitor.stale_timeout = 5
+            monitor.poll_interval = 0.01
+            monitor._stop_event = threading.Event()
+            monitor._process = Mock()
+            monitor._process.is_alive.return_value = True
+            monitor._publish = Mock()
+            monitor._read_topology = Mock(side_effect=TopologyError("invalid PMT"))
+            monitor._table_activity_handler = Mock()
+            monitor._table_activity_handler.last_activity.return_value = {
+                0: time.monotonic(), 2: time.monotonic(),
+            }
+            thread = threading.Thread(target=monitor._run)
+            thread.start()
+            try:
+                time.sleep(0.1)
+            finally:
+                monitor._stop_event.set()
+                thread.join(1)
+            self.assertEqual(monitor._read_topology.call_count, 1)
+            self.assertEqual(monitor._publish.call_count, 0)
+
+    def test_invalid_topology_is_reparsed_only_after_stale_psi_recovers(self):
+        monitor = object.__new__(TopologyMonitor)
+        monitor.pat_path = "pat.xml"
+        monitor.pmt_path = "pmt.xml"
+        monitor.initial_topology = None
+        monitor.stale_timeout = 1
+        monitor.poll_interval = 0.1
+        monitor._stop_event = _SteppedStopEvent(6)
+        monitor._process = Mock()
+        monitor._process.is_alive.return_value = True
+        monitor._publish = Mock()
+        monitor._read_topology = Mock(side_effect=TopologyError("invalid PMT"))
+        monitor._table_activity_handler = Mock()
+        monitor._table_activity_handler.last_activity.side_effect = [
+            {0: 0, 2: 0}, {0: 2.1, 2: 2.1},
+            {0: 2.1, 2: 2.1}, {0: 2.1, 2: 2.1},
+            {0: 3.4, 2: 3.4}, {0: 3.4, 2: 3.4},
+        ]
+        stat = SimpleNamespace(st_mtime_ns=1, st_ctime_ns=1, st_size=1)
+        with patch.object(ts_topology.time, "monotonic",
+                          side_effect=[0, 2.1, 3.2, 3.3, 3.4, 3.5]), \
+                patch.object(ts_topology.os, "stat", return_value=stat):
+            monitor._run()
+        self.assertEqual(monitor._read_topology.call_count, 2)
+        errors = [call.args[0].error for call in monitor._publish.call_args_list]
+        self.assertEqual(
+            [type(error) for error in errors],
+            [TopologyError, ts_topology.TopologyUnavailableError, TopologyError])
+
+    def test_unicast_monitor_forwards_packets_and_detects_topology(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(0.1)
+            forward_port = receiver.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                input_port = reservation.getsockname()[1]
+            pat = _section(0, bytes.fromhex("0001c10000"),
+                           bytes.fromhex("0001e100"))
+            pmt = _section(2, bytes.fromhex("0001c10000e101f000"),
+                           bytes.fromhex("1be101f000"))
+            payload = _packet(0, pat) + _packet(0x100, pmt)
+            stopped = threading.Event()
+
+            def send():
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                    while not stopped.wait(0.02):
+                        sender.sendto(payload, ("127.0.0.1", input_port))
+
+            thread = threading.Thread(target=send)
+            thread.start()
+            monitor = UnicastTopologyMonitor(
+                "ip", [str(input_port), "--no-reuse-port"],
+                forward_port=forward_port)
+            event = None
+            forwarded = False
+            try:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and (event is None or not forwarded):
+                    if event is None:
+                        event = monitor.poll()
+                    try:
+                        data, _ = receiver.recvfrom(2048)
+                        forwarded = data.startswith(b"\x47")
+                    except socket.timeout:
+                        pass
+                self.assertIsNotNone(event)
+                self.assertIsNone(event.error)
+                self.assertEqual(event.topology.video.pid, 257)
+                self.assertTrue(forwarded)
+            finally:
+                monitor.close()
+                stopped.set()
+                thread.join(1)
+            self.assertFalse(any(child.name == "tsduck-unicast-monitor"
+                                 for child in multiprocessing.active_children()))
+
+    def test_unicast_monitor_closes_when_no_input_arrives(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            input_port = reservation.getsockname()[1]
+        monitor = UnicastTopologyMonitor(
+            "ip", [str(input_port), "--no-reuse-port"], forward_port=12345)
+        time.sleep(0.2)
+        started = time.monotonic()
+        monitor.close()
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertFalse(any(child.name == "tsduck-unicast-monitor"
+                             for child in multiprocessing.active_children()))
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open") and
+                         hasattr(signal, "pidfd_send_signal"),
+                         "requires Linux pidfd support")
+    def test_unicast_monitor_reaps_worker_killed_while_waiting_for_stop(self):
+        context = multiprocessing.get_context("spawn")
+        receiver, sender = context.Pipe(duplex=False)
+        worker_fd = None
+        messages = []
+        with tempfile.TemporaryDirectory() as directory:
+            process = context.Process(
+                target=_crashed_unicast_cleanup, args=(sender, directory))
+            process.start()
+            sender.close()
+            try:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if receiver.poll(0.1):
+                        try:
+                            message, value = receiver.recv()
+                        except EOFError:
+                            break
+                        messages.append(message)
+                        if message == "worker":
+                            worker_fd = os.pidfd_open(value)
+                        if message == "closed":
+                            break
+                    if not process.is_alive():
+                        break
+                process.join(1)
+            finally:
+                if process.is_alive():
+                    process.kill()
+                    process.join(2)
+                if worker_fd is not None:
+                    if not select.select([worker_fd], [], [], 0)[0]:
+                        signal.pidfd_send_signal(worker_fd, signal.SIGKILL)
+                    os.close(worker_fd)
+                receiver.close()
+            self.assertIn("reaped", messages)
+            self.assertIn("closed", messages, "closing a crashed unicast worker hung")
+            self.assertEqual(process.exitcode, 0)
+
+    def test_unicast_monitor_times_out_without_an_initial_topology(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            input_port = reservation.getsockname()[1]
+        with patch.object(ts_topology, "TOPOLOGY_PROBE_TIMEOUT_SECONDS", 0.1):
+            monitor = UnicastTopologyMonitor(
+                "ip", [str(input_port), "--no-reuse-port"], forward_port=12345)
+            try:
+                time.sleep(0.2)
+                event = monitor.poll()
+                self.assertIsInstance(event.error, TopologyUnavailableError)
+                self.assertIn("timed out", str(event.error))
+            finally:
+                monitor.close()
+
+    def test_unicast_monitor_reports_input_port_conflict(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+            reservation.bind(("0.0.0.0", 0))
+            input_port = reservation.getsockname()[1]
+            with open(os.path.join(directory, "channel.log"), "w+") as log:
+                monitor = UnicastTopologyMonitor(
+                    "ip", [str(input_port), "--no-reuse-port"],
+                    out_fp=log, forward_port=12345)
+                try:
+                    deadline = time.monotonic() + 5
+                    event = None
+                    while event is None and time.monotonic() < deadline:
+                        event = monitor.poll()
+                        time.sleep(0.02)
+                    self.assertIsNotNone(event)
+                    self.assertIsInstance(event.error, TopologyUnavailableError)
+                finally:
+                    monitor.close()
+                log.seek(0)
+                self.assertIn("Address already in use", log.read())
+
     def test_describe_topology_change_identifies_effective_fields(self):
         video = ElementaryStream(
             257, 0x1B, "video", "H.264/AVC", (), (), (), None, None)
@@ -90,7 +507,7 @@ class TopologyTests(unittest.TestCase):
             "no media fields changed; PSI version counters (ignored): "
             "pat_version: 0 -> 1, pmt_version: 0 -> 1")
 
-    def test_accepted_ip_monitor_waits_through_udp_silence(self):
+    def test_accepted_ip_monitor_reports_stale_tables_after_udp_silence(self):
         processors = []
 
         class FakeObject:
@@ -105,6 +522,9 @@ class TopologyTests(unittest.TestCase):
                 super().__init__(*args)
                 self.done = threading.Event()
 
+            def registerEventHandler(self, *args):
+                pass
+
             def start(self):
                 pass
 
@@ -115,6 +535,13 @@ class TopologyTests(unittest.TestCase):
                 self.done.set()
 
         class FakeTSDuck:
+            class AbstractPluginEventHandler:
+                def __init__(self):
+                    pass
+
+                def delete(self):
+                    pass
+
             NullReport = FakeObject
             DuckContext = FakeObject
             SectionFile = FakeObject
@@ -134,7 +561,9 @@ class TopologyTests(unittest.TestCase):
                     processors[0].input, ["ip", "239.1.1.1:5000"])
                 time.sleep(0.4)
                 self.assertTrue(monitor._process.is_alive())
-                self.assertIsNone(monitor.poll())
+                event = monitor.poll()
+                self.assertIsInstance(event.error, TopologyUnavailableError)
+                self.assertEqual(str(event.error), "PAT/PMT updates stopped")
             finally:
                 monitor.close()
 
@@ -147,18 +576,27 @@ class TopologyTests(unittest.TestCase):
                           bytes.fromhex("1be101f000"))
         pmt_v1 = _section(2, bytes.fromhex("0001c30000e102f000"),
                           bytes.fromhex("1be102f000"))
-        payload = [_packet(0, pat) + _packet(0x100, pmt_v0)]
+        pmt_sections = [pmt_v0]
         payload_lock = threading.Lock()
         sender_stop = threading.Event()
+        sender_enabled = threading.Event()
+        sender_enabled.set()
         packets_sent = [0]
+        continuity = [0, 0]
 
         def send_packets():
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
                 while not sender_stop.is_set():
-                    with payload_lock:
-                        packets = payload[0]
-                    sender.sendto(packets, ("127.0.0.1", port))
-                    packets_sent[0] += 1
+                    if sender_enabled.is_set():
+                        with payload_lock:
+                            pmt = pmt_sections[0]
+                        packets = (
+                            _packet(0, pat, continuity[0])
+                            + _packet(0x100, pmt, continuity[1]))
+                        continuity[0] = (continuity[0] + 1) & 0x0F
+                        continuity[1] = (continuity[1] + 1) & 0x0F
+                        sender.sendto(packets, ("127.0.0.1", port))
+                        packets_sent[0] += 1
                     sender_stop.wait(0.05)
 
         sender_thread = threading.Thread(target=send_packets, daemon=True)
@@ -166,7 +604,7 @@ class TopologyTests(unittest.TestCase):
         monitor = None
         try:
             monitor = TopologyMonitor(
-                "ip", [str(port)], poll_interval=0.05, stale_timeout=5.0)
+                "ip", [str(port)], poll_interval=0.05, stale_timeout=0.4)
             self.assertIsNone(monitor.stdout)
             deadline = time.monotonic() + 8
             event = None
@@ -177,16 +615,50 @@ class TopologyTests(unittest.TestCase):
             self.assertIsNone(event.error)
             self.assertEqual(event.topology.video.pid, 257)
 
+            table_mtimes = (
+                os.stat(monitor.pat_path).st_mtime_ns,
+                os.stat(monitor.pmt_path).st_mtime_ns,
+            )
             sent_before = packets_sent[0]
-            deadline = time.monotonic() + 5.2
+            deadline = time.monotonic() + 0.8
             while time.monotonic() < deadline:
                 self.assertIsNone(monitor.poll())
                 self.assertTrue(monitor._process.is_alive())
                 time.sleep(0.05)
             self.assertGreater(packets_sent[0], sent_before)
+            self.assertEqual(
+                table_mtimes,
+                (os.stat(monitor.pat_path).st_mtime_ns,
+                 os.stat(monitor.pmt_path).st_mtime_ns))
+
+            sender_enabled.clear()
+            sent_before = packets_sent[0]
+            deadline = time.monotonic() + 2
+            event = None
+            while event is None and time.monotonic() < deadline:
+                event = monitor.poll()
+                time.sleep(0.02)
+            self.assertIsNotNone(event)
+            self.assertIsInstance(event.error, TopologyUnavailableError)
+            self.assertEqual(str(event.error), "PAT/PMT updates stopped")
+            self.assertEqual(packets_sent[0], sent_before)
+
+            sender_enabled.set()
+            deadline = time.monotonic() + 2
+            event = None
+            while event is None and time.monotonic() < deadline:
+                event = monitor.poll()
+                time.sleep(0.02)
+            self.assertIsNotNone(event)
+            self.assertIsNone(event.error)
+            self.assertEqual(event.topology.video.pid, 257)
+            self.assertEqual(
+                table_mtimes,
+                (os.stat(monitor.pat_path).st_mtime_ns,
+                 os.stat(monitor.pmt_path).st_mtime_ns))
 
             with payload_lock:
-                payload[0] = _packet(0, pat) + _packet(0x100, pmt_v1, 1)
+                pmt_sections[0] = pmt_v1
             deadline = time.monotonic() + 3
             event = None
             while event is None and time.monotonic() < deadline:
@@ -225,6 +697,10 @@ class TopologyTests(unittest.TestCase):
             monitor._latest_event = None
             monitor.pat_path = os.path.join(directory, "pat.xml")
             monitor.pmt_path = os.path.join(directory, "pmt.xml")
+            monitor._table_activity_handler = Mock()
+            monitor._table_activity_handler.last_activity.return_value = {
+                0: 0, 2: 0,
+            }
             monitor._receiver = Receiver()
             monitor._process = Process()
             monitor._thread = threading.Thread(target=monitor._run)
@@ -603,6 +1079,10 @@ class TopologyTests(unittest.TestCase):
         self.assertEqual(len(topology.audio), 2)
 
     def test_falls_back_for_missing_empty_non_ascii_and_unknown_metadata(self):
+        for pid in (258, 259, 260, 261):
+            ts_topology._AUDIO_LABEL_WARNED.discard((pid, "missing"))
+            ts_topology._AUDIO_LABEL_WARNED.discard(
+                (pid, "empty or invalid ASCII"))
         with self.assertLogs("ts_topology", level="WARNING") as logs:
             topology = _parse_audio_components([
                 '<component elementary_PID="258" stream_type="0x0F"/>',
@@ -629,6 +1109,7 @@ class TopologyTests(unittest.TestCase):
         self.assertTrue(any("using audio-1" in message for message in logs.output))
 
     def test_all_colliding_descriptor_labels_fall_back_and_log(self):
+        ts_topology._AUDIO_LABEL_COLLISION_WARNED.pop(("ABC", (1, 2)), None)
         component = ('<component elementary_PID="{pid}" stream_type="0x0F">'
                      '<data_component_descriptor data_component_id="0x4142">'
                      '<additional_data_component_info>43</additional_data_component_info>'

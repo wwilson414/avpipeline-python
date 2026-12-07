@@ -33,6 +33,8 @@ import threading
 import shutil
 import re
 import ipaddress
+import socket
+from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -43,7 +45,7 @@ from ffmpeg_command import (
 )
 from shaka_command import build_shaka_command
 from ts_topology import (
-    TopologyError, TopologyMonitor, TopologyMonitorEvent,
+    TopologyError, TopologyMonitor, TopologyMonitorEvent, UnicastTopologyMonitor,
     TopologyUnavailableError,
     describe_topology_change, discover_topology, same_media_topology,
     select_audio_streams,
@@ -100,6 +102,9 @@ _FFMPEG_PROGRESS_FIELDS = frozenset((
     "frame", "out_time", "drop_frames", "dup_frames", "speed", "total_size",
     "progress",
 ))
+MPEG_AUDIO_PROBE_TIMEOUT_SEC = 8
+MPEG_AUDIO_PROBE_BYTES = 1_048_576
+MPEG_AUDIO_PROBE_DURATION_SEC = 1
 
 # ------------------------------------------------------------------------------
 # Utility
@@ -157,6 +162,95 @@ def check_packager_version():
         raise RuntimeError(
             f"Shaka Packager version mismatch: required 3.9.3, "
             f"found {found!r}")
+
+
+def validate_selected_mpeg_audio(source_url, selected_audio):
+    """Fail closed unless each selected MPEG-1 audio PID contains Layer III."""
+    mpeg_audio = [stream for stream in selected_audio
+                  if stream.stream_type == 0x03]
+    if not mpeg_audio:
+        return
+
+    pids = [stream.pid for stream in mpeg_audio]
+    if any(isinstance(pid, bool) or not isinstance(pid, int)
+           or not 0 <= pid <= 0x1FFF for pid in pids):
+        raise ValueError("selected MPEG-1 audio contains an invalid PID")
+    if len(set(pids)) != len(pids):
+        raise ValueError("selected MPEG-1 audio contains duplicate PIDs")
+
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        raise ValueError("ffprobe is required to validate selected MPEG-1 audio")
+
+    for pid in pids:
+        pid_text = f"0x{pid:04X}"
+        command = [
+            ffprobe, "-v", "error",
+            "-probesize", str(MPEG_AUDIO_PROBE_BYTES),
+            "-analyzeduration", "1000000",
+            "-rw_timeout", "3000000",
+            "-read_intervals", f"%+{MPEG_AUDIO_PROBE_DURATION_SEC}",
+            "-select_streams", f"i:{pid}",
+            "-show_entries", "stream=id,codec_name",
+            "-of", "json", source_url,
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True,
+                timeout=MPEG_AUDIO_PROBE_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(
+                f"ffprobe timed out validating selected MPEG-1 audio "
+                f"PID {pid_text} after {MPEG_AUDIO_PROBE_TIMEOUT_SEC}s") from error
+        except OSError as error:
+            raise ValueError(
+                f"could not run ffprobe for selected MPEG-1 audio "
+                f"PID {pid_text}: {error}") from error
+        except subprocess.SubprocessError as error:
+            raise ValueError(
+                f"ffprobe failed validating selected MPEG-1 audio "
+                f"PID {pid_text}: {error}") from error
+
+        if result.returncode != 0:
+            detail = (result.stderr or "").strip()[:500] or "no error output"
+            raise ValueError(
+                f"ffprobe failed validating selected MPEG-1 audio "
+                f"PID {pid_text} (exit status {result.returncode}): {detail}")
+        if not isinstance(result.stdout, str):
+            raise ValueError(
+                f"ffprobe returned malformed output for selected MPEG-1 "
+                f"audio PID {pid_text}")
+        try:
+            probe = json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                f"ffprobe returned malformed JSON for selected MPEG-1 "
+                f"audio PID {pid_text}: {error}") from error
+        streams = probe.get("streams") if isinstance(probe, dict) else None
+        if not isinstance(streams, list) or len(streams) != 1 \
+                or not isinstance(streams[0], dict):
+            raise ValueError(
+                f"ffprobe returned missing or duplicate stream IDs for "
+                f"selected MPEG-1 audio PID {pid_text}")
+        stream_id = streams[0].get("id")
+        if isinstance(stream_id, int) and not isinstance(stream_id, bool):
+            parsed_id = stream_id
+        elif isinstance(stream_id, str) and re.fullmatch(
+                r"(?:0[xX][0-9a-fA-F]+|[0-9]+)", stream_id):
+            parsed_id = int(stream_id, 16 if stream_id.lower().startswith("0x")
+                             else 10)
+        else:
+            parsed_id = None
+        if parsed_id != pid:
+            raise ValueError(
+                f"ffprobe returned a missing or mismatched stream ID for "
+                f"selected MPEG-1 audio PID {pid_text}: {stream_id!r}")
+        codec_name = streams[0].get("codec_name")
+        if codec_name != "mp3":
+            raise ValueError(
+                f"selected MPEG-1 audio PID {pid_text} is "
+                f"{codec_name if isinstance(codec_name, str) else 'unknown'}, "
+                "not Layer III MP3")
 
 
 def load_config():
@@ -311,6 +405,29 @@ def normalize_source_url(source_url, local_multicast_addr):
         require_multicast_interface=True)["ffmpeg"]
 
 
+def _unicast_relay_port(excluded_ports):
+    reserved = []
+    try:
+        while True:
+            listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            reserved.append(listener)
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            if port not in excluded_ports:
+                return port
+    finally:
+        for listener in reserved:
+            listener.close()
+
+
+def _validate_unicast_ports(channel_config, channel_index):
+    if (channel_config.get("input_mode") == "unicast"
+            and channel_config.get("transcode_mode") == "transcode"
+            and channel_config["input_udp_port"]
+            == channel_config.get("packagerUdpPort", 12000 + channel_index)):
+        raise ValueError("input.udp_port must differ from the Packager UDP port")
+
+
 class ChannelSupervisor:
     """Own and supervise the active Packager and optional FFmpeg workers."""
 
@@ -341,6 +458,9 @@ class ChannelSupervisor:
 
     def start(self, name, now, command=None):
         state = self.workers[name]
+        if name == "shaka" and state["restart_count"] and command is None:
+            self.commands[name] = _new_shaka_output_generation(
+                self.commands[name], self.channel_id)
         options = {
             "stdin": subprocess.DEVNULL,
             "stdout": self.out_fp,
@@ -373,7 +493,10 @@ class ChannelSupervisor:
             if generation is not None:
                 output_dir, active_generation = generation
                 cleanup_retired_channel_generation_files(
-                    output_dir, self.channel_id, active_generation)
+                    output_dir, self.channel_id, active_generation,
+                    min_age_sec=_shaka_generation_retention_sec(
+                        self.commands[name]))
+                state["next_generation_cleanup"] = now + 60
 
     def _forward_ffmpeg_logs(self, stream, progress_enabled):
         progress = {}
@@ -562,6 +685,17 @@ class ChannelSupervisor:
                 # A producer must not run without the consumer it feeds.
                 self.stop("ffmpeg")
                 ffmpeg["next_retry_ts"] = 0
+        if (shaka["proc"] is not None and now >=
+                shaka.get("next_generation_cleanup", float("inf"))):
+            generation = _shaka_output_generation(
+                self.commands["shaka"], self.channel_id)
+            if generation is not None:
+                output_dir, active_generation = generation
+                cleanup_retired_channel_generation_files(
+                    output_dir, self.channel_id, active_generation,
+                    min_age_sec=_shaka_generation_retention_sec(
+                        self.commands["shaka"]))
+            shaka["next_generation_cleanup"] = now + 60
         if ffmpeg is not None and ffmpeg["proc"] is not None \
                 and ffmpeg["proc"].poll() is not None:
             self.failed("ffmpeg", ffmpeg["proc"].returncode, now)
@@ -820,7 +954,9 @@ class InputRecovery:
             if shaka_generation is not None:
                 output_dir, active_generation = shaka_generation
                 cleanup_retired_channel_generation_files(
-                    output_dir, self.channel_id, active_generation)
+                    output_dir, self.channel_id, active_generation,
+                    min_age_sec=_shaka_generation_retention_sec(
+                        commands.get("shaka", [])))
             self._start_worker(commands)
             self.failures = 0
             self.source_probe_failures = 0
@@ -954,14 +1090,6 @@ class InputRecovery:
                 return
         elif self.supervisor is not None:
             self._cancel_pending_topology()
-        try:
-            commands = self.build_commands(topology)
-        except (ValueError, TypeError) as error:
-            logger.exception("Channel [%s] invalid worker configuration", self.channel_id)
-            self._fault(str(error))
-            return
-        self.worker_roles = tuple(
-            name for name in ("shaka", "ffmpeg") if name in commands)
         if changed:
             _write_channel_log(
                 self.out_fp, self.channel_id, "manager", "INFO",
@@ -970,6 +1098,14 @@ class InputRecovery:
                 f"{describe_topology_change(self.topology, topology)}")
             self._clear_pending_topology()
             self._cleanup()
+        try:
+            commands = self.build_commands(topology)
+        except (ValueError, TypeError) as error:
+            logger.exception("Channel [%s] invalid worker configuration", self.channel_id)
+            self._fault(str(error))
+            return
+        self.worker_roles = tuple(
+            name for name in ("shaka", "ffmpeg") if name in commands)
         self.topology = topology
         if self.supervisor is None:
             self.supervisor = self.supervisor_factory(
@@ -1008,6 +1144,7 @@ def run_manager_loop(main_id):
     try:
         channel_config = normalize_channel_config(raw_channel_config)
         resolved_config = resolve_channel_config(channel_config)
+        _validate_unicast_ports(channel_config, channel_index)
     except ValueError as error:
         logger.error("Channel [%s] configuration error: %s", main_id, error)
         raise SystemExit(1) from error
@@ -1018,21 +1155,32 @@ def run_manager_loop(main_id):
         channel_config["video_encoder"] = resolved_config["video_encoder"]
         channel_config["audio_encoder"] = resolved_config["audio_encoder"]
 
-    source_url = channel_config.get("source")
-    try:
-        inputs = source_input(
-            source_url, config.get("localMulticastAddr"),
-            require_multicast_interface=True)
-    except ValueError as error:
-        logger.error("Channel [%s] configuration error: %s", main_id, error)
-        return
-    plugin, input_args = inputs["topology"]
     out_dir = os.path.join(base_dir, main_id)
     ensure_dir(out_dir)
     udp_port = channel_config.get("packagerUdpPort", 12000 + channel_index)
+    if channel_config.get("input_mode") == "unicast":
+        input_port = channel_config["input_udp_port"]
+        relay_port = _unicast_relay_port({input_port, udp_port})
+        relay_url = f"udp://127.0.0.1:{relay_port}"
+        inputs = {
+            "topology": ("ip", [str(input_port), "--no-reuse-port"]),
+            "source": relay_url, "ffmpeg": relay_url,
+        }
+    else:
+        try:
+            inputs = source_input(
+                channel_config.get("source"), config.get("localMulticastAddr"),
+                require_multicast_interface=True)
+        except ValueError as error:
+            logger.error("Channel [%s] configuration error: %s", main_id, error)
+            return
+    plugin, input_args = inputs["topology"]
 
     def build_commands(topology):
         audio_selection = select_audio_streams(topology, discard_first_audio)
+        if transcode_mode == "passthrough":
+            validate_selected_mpeg_audio(
+                inputs["source"], audio_selection.audio)
         commands = {
             "shaka": build_shaka_command(
                 channel_config, topology, udp_port, out_dir,
@@ -1054,21 +1202,27 @@ def run_manager_loop(main_id):
     recovery = None
     try:
         with open(task_log, "a") as out:
-            topology_monitor_factory = (
-                TopologyMonitor if transcode_mode == "transcode" else None)
-            recovery = InputRecovery(
-                main_id, plugin, input_args, build_commands, out,
-                topology_monitor_factory=topology_monitor_factory)
-            while not stop_requested[0]:
-                try:
-                    recovery.step()
-                except Exception:
-                    logger.exception("Channel [%s] manager loop exception", main_id)
-                    recovery._wait(time.time(), "manager loop exception")
-                time.sleep(1)
+            try:
+                if channel_config.get("input_mode") == "unicast":
+                    topology_monitor_factory = partial(
+                        UnicastTopologyMonitor, forward_port=relay_port)
+                else:
+                    topology_monitor_factory = (
+                        TopologyMonitor if transcode_mode == "transcode" else None)
+                recovery = InputRecovery(
+                    main_id, plugin, input_args, build_commands, out,
+                    topology_monitor_factory=topology_monitor_factory)
+                while not stop_requested[0]:
+                    try:
+                        recovery.step()
+                    except Exception:
+                        logger.exception("Channel [%s] manager loop exception", main_id)
+                        recovery._wait(time.time(), "manager loop exception")
+                    time.sleep(1)
+            finally:
+                if recovery is not None:
+                    recovery.close()
     finally:
-        if recovery is not None:
-            recovery.close()
         signal.signal(signal.SIGTERM, old_term)
         signal.signal(signal.SIGINT, old_int)
 
@@ -1081,9 +1235,11 @@ def start_tasks():
     logger.info("Starting main channel avpipeline tasks...")
     config = load_config()
     channels = config.get("multiviewChannels", [])
-    for channel in channels:
+    for channel_index, channel in enumerate(channels):
         try:
-            normalize_channel_config(channel)
+            normalized = normalize_channel_config(channel)
+            if normalized.get("enabled", True):
+                _validate_unicast_ports(normalized, channel_index)
         except ValueError as error:
             main_id = channel.get("id") if isinstance(channel, dict) else "<unknown>"
             logger.error("Channel [%s] configuration error: %s", main_id, error)
@@ -1180,8 +1336,42 @@ def _shaka_output_generation(command, channel_id):
     return None
 
 
+def _new_shaka_output_generation(command, channel_id):
+    generation = _shaka_output_generation(command, channel_id)
+    if generation is None:
+        return list(command)
+    _, previous_id = generation
+    old_suffix = f"_g{previous_id}"
+    new_suffix = f"_g{uuid4().hex[:12]}"
+    return [
+        argument.replace(old_suffix, new_suffix)
+        if isinstance(argument, str) else argument
+        for argument in command
+    ]
+
+
+def _shaka_generation_retention_sec(command):
+    options = {
+        command[index]: command[index + 1]
+        for index in range(len(command) - 1)
+        if command[index] in (
+            "--segment_duration", "--time_shift_buffer_depth",
+            "--preserved_segments_outside_live_window")
+    }
+    if "--time_shift_buffer_depth" not in options:
+        return 0
+    segment_duration = int(options.get("--segment_duration", "4"))
+    return (
+        int(options["--time_shift_buffer_depth"])
+        + segment_duration * int(
+            options.get("--preserved_segments_outside_live_window", "0"))
+        + segment_duration
+    )
+
+
 def cleanup_retired_channel_generation_files(output_dir, channel_id,
-                                             active_generation):
+                                             active_generation,
+                                             min_age_sec=0):
     if not isinstance(output_dir, str) or not output_dir:
         raise ValueError("output directory must be a non-empty path")
     if not isinstance(channel_id, str) or not channel_id \
@@ -1190,6 +1380,10 @@ def cleanup_retired_channel_generation_files(output_dir, channel_id,
     if not isinstance(active_generation, str) \
             or re.fullmatch(r"[A-Za-z0-9_-]+", active_generation) is None:
         raise ValueError("active generation id contains invalid characters")
+    if (isinstance(min_age_sec, bool)
+            or not isinstance(min_age_sec, (int, float))
+            or min_age_sec < 0):
+        raise ValueError("minimum generation age must be a non-negative number")
 
     channel_dir = Path(output_dir)
     if channel_dir.is_symlink():
@@ -1200,14 +1394,38 @@ def cleanup_retired_channel_generation_files(output_dir, channel_id,
         raise NotADirectoryError(f"channel output path is not a directory: {channel_dir}")
 
     retired_output = re.compile(
-        rf"{re.escape(channel_id)}_(?:video|audio-\d+)_g"
-        r"([A-Za-z0-9_-]+)(?:_init\.mp4|_\d+\.m4s)$")
+        rf"{re.escape(channel_id)}_(video|audio-\d+)_g"
+        r"([A-Za-z0-9_-]+)(_init\.mp4|_\d+\.m4s)$")
     removed = 0
-    for output in channel_dir.iterdir():
+    cutoff = time.time() - min_age_sec
+    outputs = list(channel_dir.iterdir())
+    fresh_segment_generations = set()
+    for output in outputs:
         match = retired_output.fullmatch(output.name)
-        if match is None or match.group(1) == active_generation:
+        if match is None or match.group(2) == active_generation \
+                or not match.group(3).endswith(".m4s"):
             continue
         if not output.is_file() and not output.is_symlink():
+            continue
+        try:
+            if output.lstat().st_mtime > cutoff:
+                fresh_segment_generations.add((match.group(1), match.group(2)))
+        except FileNotFoundError:
+            continue
+
+    for output in outputs:
+        match = retired_output.fullmatch(output.name)
+        if match is None or match.group(2) == active_generation:
+            continue
+        if not output.is_file() and not output.is_symlink():
+            continue
+        try:
+            if output.lstat().st_mtime > cutoff:
+                continue
+        except FileNotFoundError:
+            continue
+        if match.group(3) == "_init.mp4" \
+                and (match.group(1), match.group(2)) in fresh_segment_generations:
             continue
         output.unlink()
         removed += 1

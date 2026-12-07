@@ -71,3 +71,11 @@ For ordinary repository work, do not load or edit `.github/ai/` workflow state. 
 records only when handling a formal multi-agent workflow task or when the user explicitly
 references `TASK-*` or `.github/ai/`. When applicable, follow the repository's role ownership and
 single-writer rules.
+
+Only the Orchestrator may create or modify `.github/ai/tasks.md`, `task-state.json`, `handoff.md`,
+`progress.md`, and the task and progress archives, including task definitions and acceptance
+criteria. Other agents provide proposals and results to the Orchestrator. The Orchestrator keeps an
+attached `.github/ai/scripts/ai-lock.sh hold orchestrator` process alive during record edits and
+validation, then stops that exact session. The kernel releases the lock on process exit or crash;
+there is no TTL takeover. It serializes concurrent Orchestrator writes in the same worktree but
+does not authorize other roles or synchronize separate worktrees.

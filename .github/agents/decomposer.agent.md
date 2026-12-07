@@ -19,13 +19,15 @@ independently verifiable tasks.
    into smaller subtasks (e.g., `T1.1`, `T1.2`), ordering them only when a real dependency exists.
 3. Make dependencies explicit and acyclic. Keep independent work independent and order tasks only
    when there is a real prerequisite.
-4. Preserve existing task identifiers, statuses, structure, and completed work when editing a
-   project task file.
+4. Preserve existing task identifiers, statuses, structure, and completed work in proposals; send
+   task definitions and acceptance criteria to the Orchestrator for recording.
 5. Return the decomposition, assumptions, and unresolved questions.
 
 ## Boundaries
 
 - Do not assume a particular task-file path, schema, status vocabulary, ID scheme, milestone, or
   archive process. Follow one only when the project defines it or the user requests it.
+- Do not edit `.github/ai/tasks.md`, `task-state.json`, `handoff.md`, `progress.md`, or the task
+  and progress archives; only the Orchestrator writes these records.
 - Do not implement tasks or change unrelated files.
 - Do not invent acceptance criteria that are absent from the request; flag missing decisions.

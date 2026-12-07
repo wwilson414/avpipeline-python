@@ -1,5 +1,6 @@
 """Pure validation and resolution for Python channel processing configuration."""
 
+import ipaddress
 from urllib.parse import parse_qsl, urlsplit
 
 
@@ -22,7 +23,9 @@ _ENCODER_MAPPINGS = {
 
 _CHANNEL_SECTIONS = {
     "input": {
+        "mode": "input_mode",
         "source": "source",
+        "udp_port": "input_udp_port",
     },
     "video": {
         "encoder": "video_encoder",
@@ -160,9 +163,30 @@ def normalize_channel_config(channel_config):
                 raise ValueError(f"unsupported {section} option {field!r}")
             normalized[fields[field]] = value
 
-    source = normalized.get("source")
-    if not isinstance(source, str) or not source.strip():
-        raise ValueError("input.source must be a non-empty source URL")
+    input_mode = normalized.get("input_mode")
+    if "input_mode" in normalized and input_mode not in ("multicast", "unicast"):
+        raise ValueError("input.mode must be 'multicast' or 'unicast'")
+    if input_mode == "unicast":
+        if "source" in normalized:
+            raise ValueError("input.source cannot be combined with unicast input")
+        port = normalized.get("input_udp_port")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("input.udp_port must be an integer from 1 through 65535")
+    else:
+        if "input_udp_port" in normalized:
+            raise ValueError("input.udp_port requires input.mode 'unicast'")
+        source = normalized.get("source")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("input.source must be a non-empty source URL")
+        if input_mode == "multicast":
+            parsed = urlsplit(source)
+            try:
+                address = ipaddress.IPv4Address(parsed.hostname)
+                port = parsed.port
+            except (ValueError, TypeError):
+                raise ValueError("input.source must be an IPv4 multicast UDP URL") from None
+            if parsed.scheme != "udp" or not address.is_multicast or not port:
+                raise ValueError("input.source must be an IPv4 multicast UDP URL")
 
     resolved = resolve_channel_config(normalized)
     if not isinstance(normalized.get("discard_first_audio", False), bool):

@@ -8,9 +8,12 @@ its helper modules.
 The manager reads a single-program MPEG-TS source per enabled channel, discovers its topology with
 TSDuck, then runs one of two paths:
 
-- **Transcode**: FFmpeg independently reads the source and writes one interleaved MPEG-TS stream
-  over local UDP; Shaka Packager creates HLS and DASH output.
-- **Passthrough**: Shaka Packager reads the source directly; no FFmpeg worker is launched.
+- **Transcode**: FFmpeg reads the source and writes one interleaved MPEG-TS stream over local UDP;
+  Shaka Packager creates HLS and DASH output.
+- **Passthrough**: Shaka Packager reads the original stream; no FFmpeg worker is launched.
+
+For unicast input, TSDuck receives and forwards the original stream to the downstream worker over
+loopback UDP.
 
 ## Supported Features and Scope
 
@@ -136,14 +139,21 @@ Channel settings:
 | `id` | Channel identifier; used for the manager name and output directory. |
 | `enabled` | Whether `start` launches the channel. Defaults to `true`. |
 | `transcode_mode` | Required for every enabled channel: `transcode` or `passthrough`. Missing or invalid values stop startup before channel workers launch. |
-| `input.source` | Required MPEG-TS input URL, such as `udp://@239.10.0.1:5000`, or a local file path/`file://` URL. The supported topology is one program with one video and zero or more audio streams. |
+| `input.mode` | Optional `multicast` or `unicast`. Existing configurations without a mode continue to use `input.source`. |
+| `input.source` | Required for `multicast`: an IPv4 multicast URL such as `udp://@239.10.0.1:5000`. Without `input.mode`, a local file path/`file://` URL is also supported. The topology is one program with one video and zero or more audio streams. |
+| `input.udp_port` | Required for `unicast`: integer UDP receive port from 1 to 65535. Mutually exclusive with `input.source`. |
 | `audio.discard_first_audio` | Optional boolean, default `false`. When `true`, excludes only the first audio stream in source order in either mode. Remaining audio labels retain their original one-based source ordinals; valid private descriptor `0xFD` labels override the defaults. |
 | `video.encoder`, `audio.encoder` | In transcode mode, omitted keys default to `avc` (`libx264`) and `aac`. Video accepts `avc`, `h264`, `h.264`, `libx264`, or `libx265`; audio accepts `aac`, `libfdk_aac`, or `opus`. Names are matched case-insensitively after trimming whitespace. Explicit `null`, empty/whitespace, `none`, `copy`, or any other name is invalid. Passthrough ignores both fields. |
-| `packager.segment_duration`, `packager.live_window_size` | Positive integers controlling Shaka segment duration and live-window depth. Defaults are 4 seconds and 15 segments. |
+| `packager.segment_duration`, `packager.live_window_size` | Positive integers controlling Shaka segment duration and live-window depth. Defaults are 4 seconds and 15 segments. Transcode forces keyframes at the configured segment interval. |
 | `packager.preserved_segments_outside_live_window` | Positive segment-retention count; defaults to 10. |
-| `video.average_bitrate`, `video.gop_size`, `video.keyint_min` | Video rate-control and keyframe settings in transcode mode. Defaults are 8,500,000 bits/s, 60, and the GOP size. |
+| `video.average_bitrate`, `video.gop_size`, `video.keyint_min` | Video rate-control and maximum GOP settings in transcode mode. Defaults are 8,500,000 bits/s, 60, and the GOP size. Keyframes are also forced at each segment boundary. |
 | `video.debug_ffmpeg_timestamps` | Optional boolean, default `false`. In transcode mode, emits one FFmpeg progress summary every 10 seconds, including encoded video frame count and output time. Repeated non-monotonic DTS warnings are summarized while the first warning and FFmpeg errors remain visible. |
 | `packager.udp_port` | Optional local UDP port for the transcode FFmpeg-to-Shaka connection. Defaults to `12000` plus the channel's array index. |
+
+`segment_duration` is a target, not a low-latency playback guarantee. Passthrough
+segments follow source keyframes; shorter targets can increase CPU and request
+counts. Validate any tuning against representative traffic and clients; see the
+[synthetic measurements and limitations](./docs/media-performance.md).
 
 Example `mvc.json`:
 
@@ -157,6 +167,7 @@ Example `mvc.json`:
       "enabled": true,
       "transcode_mode": "transcode",
       "input": {
+        "mode": "multicast",
         "source": "udp://@239.10.0.1:5000"
       },
       "video": {
@@ -178,13 +189,29 @@ Example `mvc.json`:
 }
 ```
 
-Each enabled channel requires `transcode_mode` and `input.source`. The `video`, `audio`, and
+Each enabled channel requires `transcode_mode` and an input. For UDP unicast, configure only the
+receive port:
+
+```json
+"input": {
+  "mode": "unicast",
+  "udp_port": 5000
+}
+```
+
+TSDuck exclusively receives the unicast stream, monitors its topology, and forwards the original
+MPEG-TS over an automatically selected loopback UDP port. In transcode mode FFmpeg receives this
+relay; in passthrough mode Shaka receives it directly, without FFmpeg. The port must not be used by
+another channel or application. Unicast passthrough requires stream types supported by Shaka's
+MPEG-TS demuxer.
+
+The `video`, `audio`, and
 `packager` objects may be omitted to use their defaults. Legacy flat channel fields are not
 supported; migrate them to the grouped format before starting the manager. Unknown group options
 and malformed groups are configuration errors.
 
-In passthrough mode, encoder fields are ignored, the original MPEG-TS source goes directly to
-Shaka, and FFmpeg is not launched. In transcode mode, only absent encoder keys receive the
+In passthrough mode, encoder fields are ignored, the original MPEG-TS goes to Shaka without
+transcoding, and FFmpeg is not launched. In transcode mode, only absent encoder keys receive the
 `avc` (`libx264`) and `aac` defaults shown above. Explicit `null`, empty or whitespace-only values,
 `none`, `copy`, and any unsupported encoder name fail before managers launch; they do not select
 stream copy.
@@ -201,6 +228,24 @@ A larger FIFO absorbs temporary processing backlogs, not missing upstream data, 
 capacity per FFmpeg process. With
 `overrun_nonfatal=1`, FFmpeg continues after an overrun but may lose packets; monitor both
 FFmpeg warnings and operating-system UDP drops.
+
+Shaka crash restarts use new segment URL generations. Retired segments are retained for at least
+the configured DASH time-shift depth plus the preserved-segment duration before cleanup, so clients
+already using the previous manifest can finish fetching those segments. The manager checks for
+expired retired files once per minute while Shaka is running.
+
+Passthrough selects tracks in Shaka's PID-sorted MPEG-TS stream order and fails fast if a selected
+video or audio stream type is unsupported by Shaka 3.9.3.
+
+For selected MPEG-1 audio (`0x03`), passthrough performs a bounded `ffprobe` payload check for
+each selected PID before constructing the Shaka worker command. The probe reads at most 1 MiB or
+one second of input and has an eight-second process timeout; only Layer III (`mp3`) is accepted.
+Missing, ambiguous, malformed, timed-out, or non-MP3 probe results fail closed. Discarded and
+unselected MPEG audio is not probed. For unicast, the check reads only the existing loopback
+TSDuck relay, not the configured external receive port. The maintained Shaka Packager 3.9.3 patch
+also rejects selected MPEG audio that is not Layer III at runtime, covering stream configuration
+changes after preflight while leaving discarded tracks unaffected. This does not change the
+separate unresolved behavior for selected packetless AAC streams.
 
 The FFmpeg input URL defaults to `pkt_size=1316` and `overrun_nonfatal=1` unless the UDP source
 URL already supplies those options. A source URL's explicit `fifo_size` is retained instead of the

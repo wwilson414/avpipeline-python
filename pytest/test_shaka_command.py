@@ -6,7 +6,9 @@ from ts_topology import ElementaryStream, Topology, select_audio_streams
 
 
 def _stream(pid, media_type, audio_label=None, language=None):
-    return ElementaryStream(pid, 0, media_type, "AAC" if media_type == "audio" else "H.264",
+    stream_type = 0x0F if media_type == "audio" else 0x1B
+    return ElementaryStream(pid, stream_type, media_type,
+                            "AAC" if media_type == "audio" else "H.264",
                             (), (), (), audio_label, language)
 
 
@@ -208,7 +210,7 @@ class ShakaCommandTests(unittest.TestCase):
                 self.assertIn("playlist_name=passthrough_audio-1.m3u8",
                               descriptors[1])
 
-    def test_passthrough_uses_original_indexes_for_selected_audio(self):
+    def test_passthrough_uses_pid_sorted_indexes_and_source_audio_ordinals(self):
         topology = _topology((
             _stream(258, "audio"),
             _stream(259, "audio", "Director commentary", "fr"),
@@ -219,7 +221,7 @@ class ShakaCommandTests(unittest.TestCase):
                      topology.audio[2]))
 
         for discard_first, expected_indexes, expected_names, expected_tracks in (
-                (False, (0, 2, 3), ("audio-1", "Director commentary", "audio-3"),
+                (False, (1, 2, 3), ("audio-1", "Director commentary", "audio-3"),
                  ("audio-1", "audio-2", "audio-3")),
                 (True, (2, 3), ("Director commentary", "audio-3"),
                  ("audio-2", "audio-3"))):
@@ -230,7 +232,7 @@ class ShakaCommandTests(unittest.TestCase):
                     topology, 12007, "/streams/passthrough", "file:///input.ts",
                     audio_selection=selection)
                 descriptors = _descriptors(command)
-                self.assertIn("stream=1", descriptors[0])
+                self.assertIn("stream=0", descriptors[0])
                 self.assertEqual(len(descriptors), len(expected_indexes) + 1)
                 for descriptor, index, label, track in zip(
                         descriptors[1:], expected_indexes, expected_names,
@@ -240,6 +242,48 @@ class ShakaCommandTests(unittest.TestCase):
                     self.assertIn(f"dash_label={label}", descriptor)
                     self.assertIn(
                         f"playlist_name=passthrough_{track}.m3u8", descriptor)
+
+    def test_passthrough_indexes_by_pid_and_rejects_unsupported_selected_streams(self):
+        video = _stream(500, "video")._replace(stream_type=0x1B)
+        audio = _stream(300, "audio")._replace(stream_type=0x0F, audio_ordinal=1)
+        topology = _topology((audio,))._replace(
+            video=video, streams=(video, audio), audio=(audio,))
+        config = {"id": "unicast", "transcode_mode": "passthrough",
+                  "input_mode": "unicast"}
+        command = build_shaka_command(
+            config, topology, 12007, "/streams/unicast", "udp://127.0.0.1:21000")
+        descriptors = _descriptors(command)
+        self.assertIn(",stream=1,", descriptors[0])
+        self.assertIn(",stream=0,", descriptors[1])
+        unsupported = audio._replace(stream_type=0x11)
+        topology = topology._replace(audio=(unsupported,), streams=(video, unsupported))
+        with self.assertRaisesRegex(ValueError, "unsupported by Shaka"):
+            build_shaka_command(
+                config, topology, 12007, "/streams/unicast",
+                "udp://127.0.0.1:21000")
+        selected_config = {"id": "multicast", "transcode_mode": "passthrough"}
+        with self.assertRaisesRegex(ValueError, "unsupported by Shaka"):
+            build_shaka_command(
+                selected_config, topology, 12007, "/streams/multicast",
+                "udp://@239.1.1.1:5000", "192.0.2.1")
+
+    def test_unsupported_discarded_audio_does_not_change_track_indexes(self):
+        video = _stream(500, "video")._replace(stream_type=0x1B)
+        unsupported = _stream(200, "audio")._replace(
+            stream_type=0x11, audio_ordinal=1)
+        audio = _stream(300, "audio")._replace(
+            stream_type=0x0F, audio_ordinal=2)
+        topology = _topology((unsupported, audio))._replace(
+            video=video, streams=(video, unsupported, audio),
+            audio=(unsupported, audio))
+        selection = select_audio_streams(topology, discard_first_audio=True)
+        command = build_shaka_command(
+            {"id": "passthrough", "transcode_mode": "passthrough"},
+            topology, 12007, "/streams/passthrough", "file:///input.ts",
+            audio_selection=selection)
+        descriptors = _descriptors(command)
+        self.assertIn(",stream=1,", descriptors[0])
+        self.assertIn(",stream=0,", descriptors[1])
 
     def test_empty_audio_selection_is_video_only_in_both_modes(self):
         topologies = (_topology(), _topology((_stream(258, "audio"),)))
@@ -257,7 +301,7 @@ class ShakaCommandTests(unittest.TestCase):
                     self.assertEqual(len(descriptors), 1)
                     self.assertIn("stream=", descriptors[0])
 
-    def test_direct_multicast_uses_topology_order_and_configured_interface(self):
+    def test_direct_multicast_indexes_tracks_by_pid_and_uses_configured_interface(self):
         topology = _topology((_stream(258, "audio", "English Main", "en"),))
         topology = Topology(
             topology.transport_stream_id, topology.program_number, topology.pmt_pid,
@@ -271,7 +315,7 @@ class ShakaCommandTests(unittest.TestCase):
 
         descriptors = _descriptors(command)
         self.assertEqual(len(descriptors), 2)
-        for descriptor, stream_index in zip(descriptors, (1, 0)):
+        for descriptor, stream_index in zip(descriptors, (0, 1)):
             source = urlsplit(descriptor.split(",", 1)[0].removeprefix("in="))
             self.assertEqual((source.scheme, source.netloc),
                              ("udp", "239.1.1.1:5000"))

@@ -1282,7 +1282,7 @@ index f0203f37b863f1e7ae3195ba0134f680770c65bc..ffe4ed2cbfbfb9c7424fe8f4e968f165
    ChunkingParams chunking_params;
    chunking_params.segment_duration_in_seconds = 1;
 diff --git a/packager/media/demuxer/demuxer.cc b/packager/media/demuxer/demuxer.cc
-index d4446bf91d88f62ee668d603de6f780c30c92195..bd3cce563c050f5084be681e71ba749ae29eb18c 100644
+index d4446bf91d88f62ee668d603de6f780c30c92195..b60921b0ffe0c215c463a38765487ae199491c31 100644
 --- a/packager/media/demuxer/demuxer.cc
 +++ b/packager/media/demuxer/demuxer.cc
 @@ -6,12 +6,18 @@
@@ -1304,7 +1304,38 @@ index d4446bf91d88f62ee668d603de6f780c30c92195..bd3cce563c050f5084be681e71ba749a
  #include <string>
  #include <utility>
  #include <vector>
-@@ -97,6 +103,33 @@ Demuxer::~Demuxer() {
+@@ -84,4 +90,29 @@ bool GetStreamIndex(const std::string& stream_label, size_t* stream_index) {
+   return true;
+ }
+-
++
++std::string GetMpegAudioLayer(const std::vector<uint8_t>& codec_config) {
++  if (codec_config.empty())
++    return "unknown configuration (missing AudioSpecificConfig)";
++
++  uint32_t object_type = codec_config[0] >> 3;
++  if (object_type == 31) {
++    if (codec_config.size() < 2)
++      return "unknown configuration (truncated AudioSpecificConfig)";
++    object_type = 32 + ((codec_config[0] & 0x07) << 3) +
++                  (codec_config[1] >> 5);
++  }
++  switch (object_type) {
++    case 32:
++      return "Layer I";
++    case 33:
++      return "Layer II";
++    case 34:
++      return "Layer III";
++    default:
++      return absl::StrFormat(
++          "unknown configuration (AudioSpecificConfig object type %u)",
++          object_type);
++  }
++}
++
+ }  // namespace
+@@ -97,6 +128,33 @@ Demuxer::~Demuxer() {
      media_file_->Close();
  }
  
@@ -1338,7 +1369,7 @@ index d4446bf91d88f62ee668d603de6f780c30c92195..bd3cce563c050f5084be681e71ba749a
  void Demuxer::SetKeySource(std::unique_ptr<KeySource> key_source) {
    key_source_ = std::move(key_source);
  }
-@@ -132,6 +165,8 @@ Status Demuxer::Run() {
+@@ -132,6 +190,8 @@ Status Demuxer::Run() {
      return Status(error::CANCELLED, "Demuxer run cancelled");
  
    if (status.error_code() == error::END_OF_STREAM) {
@@ -1347,16 +1378,31 @@ index d4446bf91d88f62ee668d603de6f780c30c92195..bd3cce563c050f5084be681e71ba749a
      for (size_t stream_index : stream_indexes_) {
        status = FlushDownstream(stream_index);
        if (!status.ok())
-@@ -295,6 +330,8 @@ void Demuxer::ParserInitEvent(
+@@ -295,6 +355,23 @@ void Demuxer::ParserInitEvent(
      const bool handler_set =
          output_handlers().find(stream_index) != output_handlers().end();
      if (handler_set) {
++      if (stream_info->stream_type() == kStreamAudio &&
++          stream_info->codec() == kCodecMP3) {
++        const std::string layer =
++            GetMpegAudioLayer(stream_info->codec_config());
++        if (layer != "Layer III") {
++          init_event_status_.Update(Status(
++              error::INVALID_ARGUMENT,
++              absl::StrFormat(
++                  "Selected MPEG audio PID 0x%04x uses %s; only Layer III "
++                  "is supported.",
++                  stream_info->track_id(), layer)));
++          all_streams_ready_ = true;
++          return;
++        }
++      }
 +      if (live_pdt_clock_)
 +        live_pdt_streams_[stream_info->track_id()] = stream_info;
        track_id_to_stream_index_map_[stream_info->track_id()] = stream_index;
        stream_indexes_.push_back(stream_index);
        auto iter = language_overrides_.find(stream_index);
-@@ -316,6 +353,25 @@ void Demuxer::ParserInitEvent(
+@@ -316,6 +393,25 @@ void Demuxer::ParserInitEvent(
      }
      ++base_stream_index;
    }
@@ -1382,7 +1428,7 @@ index d4446bf91d88f62ee668d603de6f780c30c92195..bd3cce563c050f5084be681e71ba749a
    all_streams_ready_ = true;
  }
  
-@@ -376,10 +432,79 @@ bool Demuxer::PushMediaSample(uint32_t track_id,
+@@ -376,10 +472,79 @@ bool Demuxer::PushMediaSample(uint32_t track_id,
    }
    if (stream_index_iter->second == kInvalidStreamIndex)
      return true;

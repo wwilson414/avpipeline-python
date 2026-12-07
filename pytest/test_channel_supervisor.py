@@ -19,6 +19,7 @@ import avpipeline
 from avpipeline import (
     ChannelSupervisor, InputRecovery, check_packager_version, compute_backoff,
     main, resolve_transcode_mode, topology_input,
+    validate_selected_mpeg_audio,
 )
 from ts_topology import (
     ElementaryStream, Topology, TopologyError, TopologyMonitorEvent,
@@ -130,6 +131,34 @@ class LoggingIsolationTests(unittest.TestCase):
 
 
 class OutputCleanupTests(unittest.TestCase):
+    def test_retired_init_is_retained_until_all_segments_expire(self):
+        with tempfile.TemporaryDirectory() as directory:
+            channel_dir = os.path.join(directory, "ch1")
+            os.makedirs(channel_dir)
+            init = os.path.join(channel_dir, "ch1_video_gold_init.mp4")
+            segment = os.path.join(channel_dir, "ch1_video_gold_13.m4s")
+            for path in (init, segment):
+                with open(path, "w", encoding="utf-8") as output_file:
+                    output_file.write("test")
+
+            old_time = time.time() - 120
+            os.utime(init, (old_time, old_time))
+            removed = avpipeline.cleanup_retired_channel_generation_files(
+                channel_dir, "ch1", "active", min_age_sec=60)
+
+            self.assertEqual(removed, 0)
+            self.assertTrue(os.path.exists(init))
+            self.assertTrue(os.path.exists(segment))
+
+            old_time = time.time() - 120
+            os.utime(segment, (old_time, old_time))
+            removed = avpipeline.cleanup_retired_channel_generation_files(
+                channel_dir, "ch1", "active", min_age_sec=60)
+
+            self.assertEqual(removed, 2)
+            self.assertFalse(os.path.exists(init))
+            self.assertFalse(os.path.exists(segment))
+
     def test_removes_generated_segments_manifests_and_init_files_only(self):
         with tempfile.TemporaryDirectory() as directory:
             channel_dir = os.path.join(directory, "ch1")
@@ -470,6 +499,111 @@ class FakeProcess:
         self.returncode = -9
 
 
+class MpegAudioPreflightTests(unittest.TestCase):
+    @staticmethod
+    def audio(pid, stream_type=0x03, ordinal=1):
+        return ElementaryStream(
+            pid, stream_type, "audio", "MPEG-1 Audio", (), (), (),
+            None, "en", ordinal)
+
+    def test_non_mpeg_audio_and_discarded_mpeg_audio_do_not_probe(self):
+        video = ElementaryStream(257, 0x1B, "video", "H.264/AVC", (), (), (),
+                                 None, None)
+        discarded = self.audio(258, ordinal=1)
+        retained = self.audio(259, stream_type=0x0F, ordinal=2)
+        topology = Topology(
+            1, 42, 256, 257, video, (discarded, retained),
+            (video, discarded, retained))
+        selected = avpipeline.select_audio_streams(topology, True).audio
+
+        with patch("avpipeline.shutil.which") as which, \
+                patch("avpipeline.subprocess.run") as run:
+            validate_selected_mpeg_audio("udp://127.0.0.1:5000", selected)
+
+        which.assert_not_called()
+        run.assert_not_called()
+
+    def test_probes_selected_pid_with_bounded_ffprobe_options(self):
+        audio = self.audio(258)
+        result = subprocess.CompletedProcess(
+            ["ffprobe"], 0,
+            stdout=json.dumps({"streams": [
+                {"id": "0x0102", "codec_name": "mp3"}]}),
+            stderr="")
+        with patch("avpipeline.shutil.which", return_value="/usr/bin/ffprobe"), \
+                patch("avpipeline.subprocess.run", return_value=result) as run:
+            validate_selected_mpeg_audio("udp://127.0.0.1:53123", [audio])
+
+        command = run.call_args.args[0]
+        self.assertIn("i:258", command)
+        self.assertEqual(command[-1], "udp://127.0.0.1:53123")
+        self.assertEqual(run.call_args.kwargs["timeout"],
+                         avpipeline.MPEG_AUDIO_PROBE_TIMEOUT_SEC)
+        self.assertIn(str(avpipeline.MPEG_AUDIO_PROBE_BYTES), command)
+        self.assertIn("%+1", command)
+
+    def test_missing_duplicate_malformed_and_mismatched_probe_ids_fail_closed(self):
+        responses = (
+            ("{}", "missing or duplicate stream IDs"),
+            (json.dumps({"streams": [
+                {"id": "0x0102", "codec_name": "mp3"},
+                {"id": "0x0102", "codec_name": "mp3"}]}),
+             "missing or duplicate stream IDs"),
+            ("not-json", "malformed JSON"),
+            (json.dumps({"streams": [
+                {"codec_name": "mp3"}]}), "missing or mismatched stream ID"),
+            (json.dumps({"streams": [
+                {"id": "0x0103", "codec_name": "mp3"}]}),
+             "missing or mismatched stream ID"),
+        )
+        audio = self.audio(258)
+        for output, message in responses:
+            with self.subTest(output=output), \
+                    patch("avpipeline.shutil.which",
+                          return_value="/usr/bin/ffprobe"), \
+                    patch("avpipeline.subprocess.run",
+                          return_value=subprocess.CompletedProcess(
+                              ["ffprobe"], 0, stdout=output, stderr="")), \
+                    self.assertRaisesRegex(ValueError, message):
+                validate_selected_mpeg_audio("input.ts", [audio])
+
+    def test_non_mp3_probe_and_failed_or_timed_out_ffprobe_fail_closed(self):
+        audio = self.audio(258)
+        mp2 = subprocess.CompletedProcess(
+            ["ffprobe"], 0,
+            stdout=json.dumps({"streams": [
+                {"id": "0x0102", "codec_name": "mp2"}]}),
+            stderr="")
+        failures = (
+            (mp2, "not Layer III MP3"),
+            (subprocess.CompletedProcess(
+                ["ffprobe"], 3, stdout="", stderr="probe error"),
+             "exit status 3"),
+            (subprocess.TimeoutExpired("ffprobe", 8), "timed out"),
+        )
+        for failure, message in failures:
+            is_error = isinstance(failure, BaseException)
+            with self.subTest(failure=failure), \
+                    patch("avpipeline.shutil.which",
+                          return_value="/usr/bin/ffprobe"), \
+                    patch("avpipeline.subprocess.run",
+                          side_effect=failure if is_error else None,
+                          return_value=None if is_error else failure), \
+                    self.assertRaisesRegex(ValueError, message):
+                validate_selected_mpeg_audio("input.ts", [audio])
+
+    def test_duplicate_selected_pids_and_missing_ffprobe_are_explicit(self):
+        audio = self.audio(258)
+        with patch("avpipeline.subprocess.run") as run, \
+                self.assertRaisesRegex(ValueError, "duplicate PIDs"):
+            validate_selected_mpeg_audio("input.ts", [audio, audio])
+        run.assert_not_called()
+
+        with patch("avpipeline.shutil.which", return_value=None), \
+                self.assertRaisesRegex(ValueError, "ffprobe is required"):
+            validate_selected_mpeg_audio("input.ts", [audio])
+
+
 class ChannelSupervisorTests(unittest.TestCase):
     def setUp(self):
         FakeProcess.next_pid = 100
@@ -680,6 +814,55 @@ class ChannelSupervisorTests(unittest.TestCase):
         starts = [event[1] for event in self.events if event[0] == "start"]
         self.assertEqual(starts, ["packager", "ffmpeg", "packager", "ffmpeg"])
 
+    def test_packager_restart_rotates_generation_and_delays_retired_cleanup(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            init = os.path.join(output_dir, "test_video_gfirst_init.mp4")
+            segment = os.path.join(output_dir, "test_video_gfirst_100.m4s")
+            for path in (init, segment):
+                with open(path, "w", encoding="utf-8") as output_file:
+                    output_file.write("segment")
+            command = [
+                "packager",
+                "in=udp://127.0.0.1:12000,stream=0,"
+                f"init_segment={os.path.join(output_dir, 'test_video_gfirst_init.mp4')},"
+                f"segment_template={os.path.join(output_dir, 'test_video_gfirst_$Time$.m4s')},"
+                "playlist_name=test_video.m3u8",
+                "--segment_duration", "4",
+                "--time_shift_buffer_depth", "60",
+                "--preserved_segments_outside_live_window", "10",
+            ]
+            supervisor = ChannelSupervisor(
+                "test", {"shaka": command}, self.output,
+                popen=lambda process_command, **kwargs:
+                    FakeProcess(process_command, self.events))
+            try:
+                with patch("avpipeline.WORKER_PID_DIR", self.directory.name):
+                    supervisor.step(now=0)
+                    original_generation = avpipeline._shaka_output_generation(
+                        supervisor.commands["shaka"], "test")[1]
+                    supervisor.workers["shaka"]["proc"].returncode = 2
+                    supervisor.step(now=1)
+                    retry_at = supervisor.workers["shaka"]["next_retry_ts"]
+                    supervisor.step(now=retry_at)
+
+                    generation, new_id = avpipeline._shaka_output_generation(
+                        supervisor.commands["shaka"], "test")
+                    self.assertNotEqual(new_id, original_generation)
+                    self.assertEqual(generation, output_dir)
+                    self.assertIn("playlist_name=test_video.m3u8",
+                                  supervisor.commands["shaka"][1])
+                    self.assertTrue(os.path.exists(segment))
+                    self.assertEqual(
+                        avpipeline._shaka_generation_retention_sec(command), 104)
+
+                    old_time = time.time() - 105
+                    os.utime(segment, (old_time, old_time))
+                    supervisor.step(now=retry_at + 60)
+                    self.assertFalse(os.path.exists(segment))
+                    self.assertTrue(os.path.exists(init))
+            finally:
+                supervisor.close()
+
     def test_manager_uses_json_local_multicast_addr_over_source_localaddr(self):
         config = {
             "baseDir": self.directory.name,
@@ -732,6 +915,247 @@ class ChannelSupervisorTests(unittest.TestCase):
             ("ip", ["239.1.1.1:5000", "--local-address", "192.0.2.25"]),
         )
 
+    def test_manager_keeps_channel_log_open_while_stopping_workers(self):
+        config = {"baseDir": self.directory.name, "multiviewChannels": [{
+            "id": "test", "transcode_mode": "passthrough",
+            "input": {"mode": "unicast", "udp_port": 5000},
+        }]}
+
+        class Recovery:
+            def __init__(self, _channel, _plugin, _args, _commands, out, **_kwargs):
+                self.out = out
+
+            def step(self):
+                avpipeline.signal.getsignal(avpipeline.signal.SIGTERM)(None, None)
+
+            def close(self):
+                self.out.write("workers stopped\n")
+                self.out.flush()
+
+        with patch.object(avpipeline, "load_config", return_value=config), \
+                patch.object(avpipeline, "LOG_DIR", self.directory.name), \
+                patch.object(avpipeline, "InputRecovery", Recovery), \
+                patch.object(avpipeline.time, "sleep"):
+            avpipeline.run_manager_loop("test")
+
+        with open(os.path.join(self.directory.name, "test.log"),
+                  encoding="utf-8") as channel_log:
+            self.assertIn("workers stopped", channel_log.read())
+
+    def test_manager_builds_unicast_relay_for_both_modes(self):
+        video = ElementaryStream(257, 0x1B, "video", "H.264/AVC", (), (), (),
+                                 None, None)
+        audio = ElementaryStream(258, 0x0F, "audio", "AAC", (), (), (),
+                                 None, "en", 1)
+        topology = Topology(1, 42, 256, 257, video, (audio,), (video, audio))
+        captured = []
+
+        class CaptureRecovery:
+            def __init__(self, channel_id, plugin, args, build_commands, out,
+                         topology_monitor_factory=None):
+                captured.append((plugin, args, build_commands(topology),
+                                 topology_monitor_factory))
+
+            def step(self):
+                avpipeline.signal.getsignal(avpipeline.signal.SIGTERM)(None, None)
+
+            def close(self):
+                pass
+
+        for mode in ("passthrough", "transcode"):
+            config = {"baseDir": self.directory.name, "multiviewChannels": [{
+                "id": "test", "transcode_mode": mode,
+                "input": {"mode": "unicast", "udp_port": 5000},
+            }]}
+            with self.subTest(mode=mode), \
+                    patch.object(avpipeline, "load_config", return_value=config), \
+                    patch.object(avpipeline, "LOG_DIR", self.directory.name), \
+                    patch.object(avpipeline, "_unicast_relay_port", return_value=53123), \
+                    patch.object(avpipeline, "InputRecovery", CaptureRecovery), \
+                    patch.object(avpipeline.time, "sleep"):
+                avpipeline.run_manager_loop("test")
+            plugin, args, commands, monitor_factory = captured[-1]
+            self.assertEqual((plugin, args), ("ip", ["5000", "--no-reuse-port"]))
+            self.assertIs(monitor_factory.func, avpipeline.UnicastTopologyMonitor)
+            self.assertEqual(monitor_factory.keywords["forward_port"], 53123)
+            self.assertEqual("ffmpeg" in commands, mode == "transcode")
+            if mode == "transcode":
+                ffmpeg = commands["ffmpeg"]
+                self.assertIn("udp://127.0.0.1:53123?", ffmpeg[ffmpeg.index("-i") + 1])
+            else:
+                self.assertIn("in=udp://127.0.0.1:53123?reuse=1,stream=0",
+                              commands["shaka"][1])
+
+    def test_manager_preflights_only_retained_mpeg_pid_from_unicast_relay(self):
+        video = ElementaryStream(257, 0x1B, "video", "H.264/AVC", (), (), (),
+                                 None, None)
+        discarded = ElementaryStream(
+            258, 0x03, "audio", "MPEG-1 Audio", (), (), (), None, "en", 1)
+        retained = ElementaryStream(
+            259, 0x03, "audio", "MPEG-1 Audio", (), (), (), None, "en", 2)
+        topology = Topology(
+            1, 42, 256, 257, video, (discarded, retained),
+            (video, discarded, retained))
+        config = {"baseDir": self.directory.name, "multiviewChannels": [{
+            "id": "test", "transcode_mode": "passthrough",
+            "input": {"mode": "unicast", "udp_port": 5000},
+            "audio": {"discard_first_audio": True},
+        }]}
+        config_path = os.path.join(self.directory.name, "mvc.json")
+        with open(config_path, "w", encoding="utf-8") as config_file:
+            json.dump(config, config_file)
+        events = []
+        commands = []
+
+        class CaptureRecovery:
+            def __init__(self, channel_id, plugin, args, build_commands, out,
+                         topology_monitor_factory=None):
+                commands.extend(build_commands(topology).values())
+
+            def step(self):
+                avpipeline.signal.getsignal(avpipeline.signal.SIGTERM)(None, None)
+
+            def close(self):
+                pass
+
+        original_build_shaka_command = avpipeline.build_shaka_command
+
+        def capture_shaka(*args, **kwargs):
+            events.append("shaka")
+            return original_build_shaka_command(*args, **kwargs)
+
+        def fake_probe(command, **kwargs):
+            events.append("ffprobe")
+            return subprocess.CompletedProcess(
+                command, 0,
+                stdout=json.dumps({"streams": [
+                    {"id": "0x0103", "codec_name": "mp3"}]}),
+                stderr="")
+
+        with patch.object(avpipeline, "JSON_FILE", config_path), \
+                patch.object(avpipeline, "LOG_DIR", self.directory.name), \
+                patch.object(avpipeline, "_unicast_relay_port",
+                             return_value=53123), \
+                patch.object(avpipeline, "InputRecovery", CaptureRecovery), \
+                patch.object(avpipeline, "build_shaka_command",
+                             side_effect=capture_shaka), \
+                patch("avpipeline.shutil.which",
+                      return_value="/usr/bin/ffprobe"), \
+                patch("avpipeline.subprocess.run",
+                      side_effect=fake_probe) as run, \
+                patch.object(avpipeline.time, "sleep"):
+            avpipeline.run_manager_loop("test")
+
+        self.assertEqual(events, ["ffprobe", "shaka"])
+        self.assertEqual(run.call_count, 1)
+        probe_command = run.call_args.args[0]
+        self.assertIn("i:259", probe_command)
+        self.assertEqual(probe_command[-1], "udp://127.0.0.1:53123")
+        self.assertNotIn("udp://127.0.0.1:5000", probe_command)
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(any("stream=2" in argument
+                            for argument in commands[0]))
+
+    def test_workers_stop_before_revalidation_after_simple_topology_change(self):
+        first, changed = ("first",), ("changed",)
+        events = []
+        discoveries = []
+
+        def discover(_plugin, _args):
+            discoveries.append(None)
+            return first if len(discoveries) == 1 else changed
+
+        def build(topology):
+            events.append(("validate", topology))
+            return {"shaka": ["packager"]}
+
+        class FakeSupervisor:
+            input_lost = False
+
+            def __init__(self, _channel, _commands, _out):
+                pass
+
+            def step(self, _now):
+                pass
+
+            def close(self):
+                events.append(("stop", first))
+
+        recovery = InputRecovery(
+            "test", "file", ["input.ts"], build, self.output,
+            discoverer=discover, supervisor_factory=FakeSupervisor)
+        try:
+            recovery.step(now=0)
+            recovery.step(now=30)
+            self.assertNotIn(("validate", changed), events)
+            recovery.step(now=30 + avpipeline.TOPOLOGY_STABILITY_SEC)
+            self.assertLess(events.index(("stop", first)),
+                           events.index(("validate", changed)))
+        finally:
+            recovery.close()
+
+    def test_workers_stop_before_revalidation_after_monitored_topology_change(self):
+        first, changed = ("first",), ("changed",)
+        events = []
+        monitors = []
+
+        class FakeMonitor:
+            def __init__(self, *_args, **_kwargs):
+                self.event = None
+                monitors.append(self)
+
+            def poll(self):
+                event, self.event = self.event, None
+                return event
+
+            def close(self):
+                pass
+
+        class FakeSupervisor:
+            input_lost = False
+
+            def __init__(self, _channel, _commands, _out):
+                pass
+
+            def step(self):
+                pass
+
+            def close(self):
+               events.append(("stop", first))
+
+        def build(topology):
+            events.append(("validate", topology))
+            return {"shaka": ["packager"]}
+
+        recovery = InputRecovery(
+            "test", "ip", [], build, self.output,
+            supervisor_factory=FakeSupervisor,
+            topology_monitor_factory=FakeMonitor)
+        try:
+            recovery.step(now=0)
+            monitors[0].event = TopologyMonitorEvent(first, None)
+            recovery.step(now=1)
+            monitors[0].event = TopologyMonitorEvent(changed, None)
+            recovery.step(now=2)
+            self.assertNotIn(("validate", changed), events)
+            monitors[0].event = TopologyMonitorEvent(changed, None)
+            recovery.step(now=2 + avpipeline.TOPOLOGY_STABILITY_SEC)
+            self.assertLess(events.index(("stop", first)),
+                            events.index(("validate", changed)))
+        finally:
+            recovery.close()
+
+    def test_unicast_input_cannot_share_packager_port(self):
+        config = {"multiviewChannels": [{
+            "id": "test", "transcode_mode": "transcode",
+            "input": {"mode": "unicast", "udp_port": 12000},
+        }]}
+        with patch.object(avpipeline, "load_config", return_value=config), \
+                patch.object(avpipeline.subprocess, "Popen") as popen, \
+                self.assertRaises(SystemExit):
+            avpipeline.start_tasks()
+        popen.assert_not_called()
+
     def _run_manager_with_topology(self, channel):
         config = {
             "baseDir": self.directory.name,
@@ -742,11 +1166,12 @@ class ChannelSupervisorTests(unittest.TestCase):
         with open(config_path, "w", encoding="utf-8") as config_file:
             json.dump(config, config_file)
 
-        video = ElementaryStream(257, 0, "video", "H.264/AVC", (), (), (), None, None)
+        video = ElementaryStream(257, 0x1B, "video", "H.264/AVC", (), (), (),
+                                 None, None)
         audio = ElementaryStream(
-            258, 0, "audio", "AAC", (), (), (), None, "en", 1)
+            258, 0x0F, "audio", "AAC", (), (), (), None, "en", 1)
         audio2 = ElementaryStream(
-            259, 0, "audio", "AAC", (), (), (), None, "en", 2)
+            259, 0x0F, "audio", "AAC", (), (), (), None, "en", 2)
         topology = Topology(
             1, 42, 256, 257, video, (audio, audio2),
             (video, audio, audio2))
@@ -1654,6 +2079,9 @@ class ChannelSupervisorTests(unittest.TestCase):
             def abort(self):
                 self.done.set()
 
+            def registerEventHandler(self, *args):
+                pass
+
             def delete(self):
                 pass
 
@@ -1662,6 +2090,13 @@ class ChannelSupervisorTests(unittest.TestCase):
                 pass
 
         class FakeTSDuck:
+            class AbstractPluginEventHandler:
+                def __init__(self):
+                    pass
+
+                def delete(self):
+                    pass
+
             @staticmethod
             def NullReport():
                 return FakeReport()
