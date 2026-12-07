@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from typing import NamedTuple, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
 
@@ -117,9 +118,16 @@ _AUDIO = {0x03: "MPEG-1 Audio", 0x04: "MPEG-2 Audio", 0x0F: "AAC",
 _DESCRIPTOR_TAGS = {"ISO_639_language_descriptor": 0x0A,
                     "data_component_descriptor": 0xFD}
 _LOG = logging.getLogger(__name__)
+_AUDIO_LABEL_WARNED = set()
+_AUDIO_LABEL_COLLISION_WARNED = OrderedDict()
+_AUDIO_LABEL_COLLISION_WARNED_MAX = 1024
+_AUDIO_LABEL_COLLISION_WARNED_LOCK = threading.Lock()
 TOPOLOGY_PROBE_TIMEOUT_SECONDS = 10.0
 TOPOLOGY_EXIT_GRACE_SECONDS = 0.25
 TOPOLOGY_KILL_GRACE_SECONDS = 1.0
+_PSI_ACTIVITY_EVENT_CODE = 77
+_PAT_TABLE_ID = 0
+_PMT_TABLE_ID = 2
 _ISO639_CODES = frozenset("""
 aa aar ab abk ace ach ada ady ae af afa afh afr ain ak aka akk ale alg alt am amh an ang anp apa
 ar ara arc arg arn arp art arw as asm ast ath aus av ava ave awa ay aym az aze ba bad bai bak bal
@@ -174,8 +182,11 @@ def _audio_descriptor_label(stream, ordinal):
             return label
     reason = "missing" if not stream.private_0xfd else "empty or invalid ASCII"
     fallback = f"audio-{ordinal}"
-    _LOG.warning("Audio ES PID %d has %s 0xFD label; using %s",
-                 stream.pid, reason, fallback)
+    warning_key = (stream.pid, reason)
+    if warning_key not in _AUDIO_LABEL_WARNED:
+        _AUDIO_LABEL_WARNED.add(warning_key)
+        _LOG.warning("Audio ES PID %d has %s 0xFD label; using %s",
+                     stream.pid, reason, fallback)
     return None
 
 
@@ -185,6 +196,19 @@ def _normalize_language(value):
             and code in _ISO639_CODES and code != "und"):
         return code
     return "en"
+
+
+def _warn_audio_label_collision(label, indices):
+    warning_key = (label, tuple(indices))
+    with _AUDIO_LABEL_COLLISION_WARNED_LOCK:
+        if warning_key in _AUDIO_LABEL_COLLISION_WARNED:
+            return
+        _AUDIO_LABEL_COLLISION_WARNED[warning_key] = None
+        if len(_AUDIO_LABEL_COLLISION_WARNED) > _AUDIO_LABEL_COLLISION_WARNED_MAX:
+            _AUDIO_LABEL_COLLISION_WARNED.popitem(last=False)
+        _LOG.warning(
+            "Audio label %r collides for ordinals %s; using audio-N fallbacks",
+            label, indices)
 
 
 def _normalize_audio(streams):
@@ -202,8 +226,7 @@ def _normalize_audio(streams):
         if not duplicates:
             break
         for label, indices in duplicates.items():
-            _LOG.warning("Audio label %r collides for ordinals %s; using audio-N fallbacks",
-                         label, indices)
+            _warn_audio_label_collision(label, indices)
             for ordinal in indices:
                 labels[ordinal - 1] = None
 
@@ -501,7 +524,8 @@ class TopologyMonitor:
     """Monitor PSI tables without forwarding MPEG-TS media bytes."""
 
     def __init__(self, input_plugin, input_args, initial_topology=None,
-                 out_fp=None, poll_interval=0.1, stale_timeout=5.0):
+                 out_fp=None, poll_interval=0.1, stale_timeout=5.0,
+                 forward_port=None):
         if poll_interval <= 0 or stale_timeout <= 0:
             raise ValueError("topology monitor timing values must be positive")
         self.input_plugin = input_plugin
@@ -520,17 +544,54 @@ class TopologyMonitor:
         self._processor_objects = []
         self._processor_done = threading.Event()
         tsduck = _load_tsduck()
-        report = tsduck.NullReport()
+        report = (tsduck.StdErrReport() if forward_port is not None
+                  else tsduck.NullReport())
         duck = tsduck.DuckContext(report)
         section_file = tsduck.SectionFile(duck)
         processor = tsduck.TSProcessor(report)
-        self._processor_objects.extend((section_file, processor, duck, report))
+        class PSIActivityHandler(tsduck.AbstractPluginEventHandler):
+            """Record every PAT/PMT section, including unchanged versions."""
+
+            def __init__(self):
+                super().__init__()
+                now = time.monotonic()
+                self._lock = threading.Lock()
+                self._last_activity = {
+                    _PAT_TABLE_ID: now,
+                    _PMT_TABLE_ID: now,
+                }
+
+            def handlePluginEvent(self, context, event_data):
+                if context.event_code == _PSI_ACTIVITY_EVENT_CODE and event_data:
+                    table_id = event_data[0]
+                    if table_id in self._last_activity:
+                        with self._lock:
+                            self._last_activity[table_id] = time.monotonic()
+                return True
+
+            def last_activity(self):
+                with self._lock:
+                    return dict(self._last_activity)
+
+        self._table_activity_handler = PSIActivityHandler()
+        self._processor_objects.extend(
+            (section_file, processor, duck, report,
+             self._table_activity_handler))
         processor.input = [self.input_plugin, *self.input_args]
         processor.plugins = [
+            ["tables", "--tid", str(_PAT_TABLE_ID),
+             "--tid", str(_PMT_TABLE_ID), "--all-sections",
+             "--event-code", str(_PSI_ACTIVITY_EVENT_CODE)],
             ["tables", "--tid", "0", "--rewrite-xml", "--xml-output", self.pat_path],
             ["tables", "--tid", "2", "--rewrite-xml", "--xml-output", self.pmt_path],
         ]
-        processor.output = ["drop"]
+        processor.registerEventHandler(
+            self._table_activity_handler, _PSI_ACTIVITY_EVENT_CODE)
+        if forward_port is None:
+            processor.output = ["drop"]
+        else:
+            processor.initial_input_packets = 1
+            processor.output = ["ip", f"127.0.0.1:{forward_port}"]
         try:
             processor.start()
         except Exception as error:
@@ -577,12 +638,13 @@ class TopologyMonitor:
 
     def _run(self):
         previous_topology = self.initial_topology
-        topology_accepted = previous_topology is not None
         published_error = None
         pending_error = None
         pending_error_since = None
+        retry_table_read = True
         table_versions = {}
-        last_table_time = time.monotonic()
+        table_paths = (self.pat_path, self.pmt_path)
+        stale_error = (TopologyUnavailableError, "PAT/PMT updates stopped")
         while not self._stop_event.is_set():
             if not self._process.is_alive():
                 reason = getattr(self, "_processor_error", None) or \
@@ -593,48 +655,59 @@ class TopologyMonitor:
 
             now = time.monotonic()
             table_updated = False
-            for path in (self.pat_path, self.pmt_path):
+            for path in table_paths:
                 try:
                     stat = os.stat(path)
                 except FileNotFoundError:
+                    continue
+                except OSError:
+                    # A transient stat failure must not terminate the monitor.
+                    # The next poll can observe the current table version.
                     continue
                 version = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
                 if table_versions.get(path) != version:
                     table_versions[path] = version
                     table_updated = True
-            if table_updated:
-                last_table_time = now
 
-            if len(table_versions) == 2:
+            activity = self._table_activity_handler.last_activity()
+            tables_live = all(
+                now - activity[table_id] < self.stale_timeout
+                for table_id in (_PAT_TABLE_ID, _PMT_TABLE_ID))
+            if (len(table_versions) == len(table_paths) and tables_live
+                    and (table_updated or retry_table_read
+                         or published_error == stale_error)):
                 try:
                     topology = self._read_topology(self.pat_path, self.pmt_path)
                 except (ET.ParseError, OSError):
-                    pass
+                    retry_table_read = True
                 except ValueError as error:
+                    retry_table_read = False
                     error_key = (type(error), str(error))
                     if error_key != pending_error:
                         pending_error = error_key
                         pending_error_since = now
-                    elif now - pending_error_since >= 2.0:
-                        if error_key != published_error:
-                            self._publish(TopologyMonitorEvent(None, error))
-                        published_error = error_key
                 else:
+                    retry_table_read = False
                     pending_error = None
                     pending_error_since = None
                     if topology != previous_topology or published_error is not None:
                         self._publish(TopologyMonitorEvent(topology, None))
                     previous_topology = topology
-                    topology_accepted = True
                     published_error = None
 
-            if (now - last_table_time >= self.stale_timeout
-                    and not topology_accepted):
-                error_key = (TopologyUnavailableError, "PAT/PMT updates stopped")
-                if published_error != error_key:
+            if (tables_live and pending_error is not None
+                    and now - pending_error_since >= 2.0
+                    and pending_error != published_error):
+                error_type, message = pending_error
+                self._publish(TopologyMonitorEvent(
+                    None, error_type(message)))
+                published_error = pending_error
+
+            if not tables_live:
+                if published_error != stale_error:
                     self._publish(TopologyMonitorEvent(
-                        None, TopologyUnavailableError("PAT/PMT updates stopped")))
-                published_error = error_key
+                        None, TopologyUnavailableError(stale_error[1])))
+                published_error = stale_error
             self._stop_event.wait(self.poll_interval)
 
     def poll(self):
@@ -660,3 +733,97 @@ class TopologyMonitor:
         for native_object in self._processor_objects:
             native_object.delete()
         self._directory.cleanup()
+
+
+def _unicast_monitor_worker(input_args, initial_topology, forward_port,
+                            directory, log_path, connection, stop_receiver):
+    tempfile.tempdir = directory
+    monitor = None
+    try:
+        if log_path is not None:
+            handler = logging.FileHandler(log_path, encoding="utf-8")
+            handler.setFormatter(logging.Formatter(
+                "%(asctime)s [%(levelname)s] tsduck: %(message)s"))
+            _LOG.addHandler(handler)
+            os.dup2(handler.stream.fileno(), 2)
+        monitor = TopologyMonitor(
+            "ip", input_args, initial_topology, forward_port=forward_port)
+        while not stop_receiver.poll(0.1):
+            event = monitor.poll()
+            if event is not None:
+                connection.send(event)
+    except Exception as error:
+        connection.send(TopologyMonitorEvent(
+            None, TopologyUnavailableError(
+                f"unicast TSDuck monitor failed: {type(error).__name__}: {error}")))
+    finally:
+        if monitor is not None:
+            monitor.close()
+        connection.close()
+        stop_receiver.close()
+
+
+class UnicastTopologyMonitor:
+    """Isolate a unicast receiver which also forwards its packets locally."""
+
+    def __init__(self, input_plugin, input_args, initial_topology=None,
+                 out_fp=None, forward_port=None):
+        if input_plugin != "ip" or forward_port is None:
+            raise ValueError("unicast monitoring requires an IP input and forward port")
+        self._directory = _temporary_probe_directory()
+        context = multiprocessing.get_context("spawn")
+        self._receiver, sender = context.Pipe(duplex=False)
+        # A killed Event waiter can make a later Event.set() block indefinitely.
+        stop_receiver, self._stop_sender = context.Pipe(duplex=False)
+        self._process = context.Process(
+            target=_unicast_monitor_worker,
+            args=(input_args, initial_topology, forward_port,
+                  self._directory.name, getattr(out_fp, "name", None),
+                  sender, stop_receiver),
+            name="tsduck-unicast-monitor")
+        try:
+            self._process.start()
+        except Exception:
+            self._receiver.close()
+            sender.close()
+            stop_receiver.close()
+            self._stop_sender.close()
+            self._directory.cleanup()
+            raise
+        sender.close()
+        stop_receiver.close()
+        self._deadline = time.monotonic() + TOPOLOGY_PROBE_TIMEOUT_SECONDS
+        self._awaiting_topology = initial_topology is None
+        self._closed = False
+
+    def poll(self):
+        if self._receiver.poll():
+            try:
+                event = self._receiver.recv()
+            except EOFError:
+                return TopologyMonitorEvent(
+                    None, TopologyUnavailableError("unicast TSDuck monitor exited"))
+            if event.topology is not None:
+                self._awaiting_topology = False
+            return event
+        if not self._process.is_alive():
+            return TopologyMonitorEvent(
+                None, TopologyUnavailableError("unicast TSDuck monitor exited"))
+        if self._awaiting_topology and time.monotonic() >= self._deadline:
+            self._awaiting_topology = False
+            return TopologyMonitorEvent(
+                None, TopologyUnavailableError("unicast PAT/PMT topology probe timed out"))
+        return None
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_sender.close()
+        try:
+            _stop_and_reap_probe(self._process)
+        finally:
+            self._receiver.close()
+            if not self._process.is_alive():
+                self._process.close()
+                self._directory.cleanup()

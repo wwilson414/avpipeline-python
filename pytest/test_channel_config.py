@@ -111,6 +111,14 @@ class ResolveChannelConfigTests(unittest.TestCase):
                 resolve_channel_config({
                     "transcode_mode": "transcode", "source": source})
 
+    def test_explicit_udp_socket_and_fifo_options_remain_in_source_url(self):
+        source = (
+            "udp://127.0.0.1:5000?buffer_size=4194304&fifo_size=131072")
+        normalized = normalize_channel_config({
+            "transcode_mode": "transcode", "input": {"source": source}})
+
+        self.assertEqual(normalized["source"], source)
+
     def test_disabled_channel_is_exempt_from_mode_and_encoder_validation(self):
         for config in (
                 {"enabled": False},
@@ -148,6 +156,44 @@ class ResolveChannelConfigTests(unittest.TestCase):
 
 
 class NormalizeChannelConfigTests(unittest.TestCase):
+    def test_explicit_multicast_and_unicast_inputs(self):
+        for mode in ("transcode", "passthrough"):
+            with self.subTest(mode=mode):
+                multicast = normalize_channel_config({
+                    "transcode_mode": mode,
+                    "input": {"mode": "multicast",
+                              "source": "udp://@239.1.1.1:5000"},
+                })
+                self.assertEqual(multicast["input_mode"], "multicast")
+                self.assertEqual(multicast["source"], "udp://@239.1.1.1:5000")
+                unicast = normalize_channel_config({
+                    "transcode_mode": mode,
+                    "input": {"mode": "unicast", "udp_port": 5000},
+                })
+                self.assertEqual(unicast["input_mode"], "unicast")
+                self.assertEqual(unicast["input_udp_port"], 5000)
+                self.assertNotIn("source", unicast)
+
+    def test_invalid_input_modes_and_ports_fail_fast(self):
+        inputs = (
+            {"mode": None, "source": "udp://@239.1.1.1:5000"},
+            {"mode": "other", "source": "udp://@239.1.1.1:5000"},
+            {"mode": "multicast", "source": "udp://127.0.0.1:5000"},
+            {"mode": "multicast", "source": "udp://@239.1.1.1"},
+            {"mode": "multicast", "source": "file:///input.ts"},
+            {"mode": "unicast"},
+            {"mode": "unicast", "udp_port": 0},
+            {"mode": "unicast", "udp_port": 65536},
+            {"mode": "unicast", "udp_port": True},
+            {"mode": "unicast", "udp_port": "5000"},
+            {"mode": "unicast", "udp_port": 5000, "source": "file:///input.ts"},
+            {"udp_port": 5000, "source": "file:///input.ts"},
+        )
+        for input_config in inputs:
+            with self.subTest(input=input_config), self.assertRaisesRegex(ValueError, "input\\."):
+                normalize_channel_config({
+                    "transcode_mode": "transcode", "input": input_config})
+
     def test_grouped_options_are_normalized_without_mutating_input(self):
         config = {
             "id": "test", "enabled": True, "transcode_mode": "transcode",

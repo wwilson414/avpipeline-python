@@ -61,6 +61,8 @@ def build_ffmpeg_command(source_url, selection, udp_port, channel_config=None):
     video_average_bitrate = positive_integer(
         channel_config, "video_average_bitrate", DEFAULT_VIDEO_AVERAGE_BITRATE)
     video_gop_size = positive_integer(channel_config, "video_gop_size", 60)
+    segment_duration = positive_integer(
+        channel_config, "segment_duration", 4)
     video_keyint_min = min(
         positive_integer(channel_config, "video_keyint_min", video_gop_size),
         video_gop_size)
@@ -146,6 +148,8 @@ def build_ffmpeg_command(source_url, selection, udp_port, channel_config=None):
             "-bufsize:v", str(video_peak_bitrate * 2),
             "-g:v", str(video_gop_size),
             "-keyint_min:v", str(video_keyint_min),
+            "-force_key_frames:v",
+            f"expr:gte(t,n_forced*{segment_duration})",
 
             # Predictable low-delay encoded output for Shaka.
             "-bf:v", "0",

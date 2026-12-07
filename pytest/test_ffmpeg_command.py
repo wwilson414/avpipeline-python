@@ -57,6 +57,16 @@ class FFmpegCommandTests(unittest.TestCase):
         self.assertEqual(command[-3:], [
             "-f", "mpegts", "udp://127.0.0.1:12000?pkt_size=1316"])
 
+    def test_probe_and_mpegts_mux_controls_keep_ffmpeg_defaults(self):
+        command = build_ffmpeg_command(
+            "udp://127.0.0.1:5000", _selection(), 12000)
+
+        for option in (
+                "-probesize", "-analyzeduration", "-max_interleave_delta",
+                "-muxdelay", "-muxpreload", "-flush_packets"):
+            with self.subTest(option=option):
+                self.assertNotIn(option, command)
+
     def test_udp_timestamp_discontinuity_correction_is_active_without_copyts_or_timeout(
             self):
         command = build_ffmpeg_command(
@@ -128,9 +138,10 @@ class FFmpegCommandTests(unittest.TestCase):
         self.assertEqual(command[-3:], [
             "-f", "mpegts", "udp://127.0.0.1:12000?pkt_size=1316"])
 
-    def test_udp_fifo_size_is_estimated_from_video_bitrate(self):
+    def test_udp_fifo_uses_bounded_video_estimate_in_188_byte_units(self):
         source = "udp://127.0.0.1:5000?reuse=1&"
         cases = (
+            (8500000, 65536),
             (1000000, 65536),
             (9856614, 65536),
             (9856615, 65537),
@@ -163,8 +174,8 @@ class FFmpegCommandTests(unittest.TestCase):
     def test_udp_source_options_override_defaults_without_duplicates(self):
         sources = (
             ("udp://127.0.0.1:5000?reuse=1&pkt_size=1400"
-             "&overrun_nonfatal=0&fifo_size=131072", ""),
-            ("udp://127.0.0.1:5000?fifo_size=131072",
+             "&buffer_size=4194304&overrun_nonfatal=0&fifo_size=131072", ""),
+            ("udp://127.0.0.1:5000?buffer_size=4194304&fifo_size=131072",
              "&pkt_size=1316&overrun_nonfatal=1"),
         )
         for source, added in sources:
@@ -201,9 +212,18 @@ class FFmpegCommandTests(unittest.TestCase):
             "-bufsize:v": "22588236",
             "-g:v": "60",
             "-keyint_min:v": "60",
+            "-force_key_frames:v": "expr:gte(t,n_forced*4)",
         }
         for option, value in expected.items():
             self.assertEqual(command[command.index(option) + 1], value)
+
+    def test_forces_video_keyframes_at_configured_segment_boundaries(self):
+        command = build_ffmpeg_command(
+            "file:input.ts", _selection(), 12000,
+            {"video_gop_size": 60, "segment_duration": 6})
+        self.assertEqual(
+            command[command.index("-force_key_frames:v") + 1],
+            "expr:gte(t,n_forced*6)")
 
     def test_omitted_video_and_audio_encoders_default_independently(self):
         for config in ({"audio_encoder": "aac"}, {"video_encoder": "avc"}):

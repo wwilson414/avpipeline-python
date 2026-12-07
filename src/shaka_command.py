@@ -98,8 +98,17 @@ def build_shaka_command(channel_config, topology, udp_port, output_dir,
             raise ValueError("topology cannot unambiguously select video and audio streams")
         if sum(stream.media_type == "video" for stream in topology.streams) != 1:
             raise ValueError("topology must contain exactly one video stream")
+        supported_types = {0x03, 0x0F, 0x1B, 0x24, 0x81}
+        if any(stream.stream_type not in supported_types
+               for stream in (topology.video, *audio_selection.audio)):
+            raise ValueError(
+                "passthrough contains a selected stream type unsupported by Shaka")
+        streams = sorted(
+            (stream for stream in topology.streams
+             if stream.stream_type in supported_types),
+            key=lambda stream: stream.pid)
         stream_indexes = {
-            stream.pid: ordinal for ordinal, stream in enumerate(topology.streams)}
+            stream.pid: ordinal for ordinal, stream in enumerate(streams)}
     else:
         source = f"udp://127.0.0.1:{udp_port}"
         stream_indexes = None
