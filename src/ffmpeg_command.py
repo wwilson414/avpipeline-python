@@ -111,8 +111,9 @@ def build_ffmpeg_command(source_url, selection, udp_port, channel_config=None):
     command = [
         "ffmpeg", "-hide_banner", "-nostdin", "-loglevel",
         "warning",
-        # Normalize MPEG-TS timestamp jumps before Shaka segments the output.
-        "-dts_delta_threshold", "1",
+        # Keep FFmpeg's 10-second tolerance: tighter correction can oscillate
+        # the shared input offset when only one audio track jumps.
+        "-dts_delta_threshold", "10",
         # Continue from damaged startup frames and expose frames before the first keyframe.
         "-err_detect:v", "ignore_err",
         "-flags:v", "+output_corrupt",
