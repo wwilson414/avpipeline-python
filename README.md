@@ -296,6 +296,10 @@ paths and the configured output directory.
 
 FFmpeg timestamp-discontinuity messages and the first non-monotonic DTS warning are logged at
 warning level; repeated DTS warnings are summarized. These messages do not restart workers.
+Input timestamp correction uses FFmpeg's default 10-second discontinuity threshold. A tighter
+1-second threshold can repeatedly shift the shared input offset back and forth when one audio
+track jumps by slightly more than a second. This tolerance does not repair corrupt source frames
+or guarantee audio/video synchronization for a source with inconsistent track timestamps.
 
 ### HLS Program Date Time
 

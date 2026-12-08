@@ -44,7 +44,7 @@ class FFmpegCommandTests(unittest.TestCase):
         self.assertEqual(
             command[command.index("-af") + 1], "aresample=async=1")
         self.assertEqual(
-            command[command.index("-dts_delta_threshold") + 1], "1")
+            command[command.index("-dts_delta_threshold") + 1], "10")
         self.assertEqual(
             command[command.index("-fps_mode:v") + 1], "cfr")
         self.assertNotIn("-timeout", command)
@@ -67,14 +67,14 @@ class FFmpegCommandTests(unittest.TestCase):
             with self.subTest(option=option):
                 self.assertNotIn(option, command)
 
-    def test_udp_timestamp_discontinuity_correction_is_active_without_copyts_or_timeout(
+    def test_udp_timestamp_correction_keeps_default_tolerance_without_copyts_or_timeout(
             self):
         command = build_ffmpeg_command(
             "udp://239.1.2.3:5000", _selection(), 12000)
 
         self.assertEqual(command.count("-i"), 1)
         self.assertEqual(
-            command[command.index("-dts_delta_threshold") + 1], "1")
+            command[command.index("-dts_delta_threshold") + 1], "10")
         self.assertEqual(
             command[command.index("-correct_ts_overflow") + 1], "0")
         self.assertNotIn("-copyts", command)
@@ -100,7 +100,7 @@ class FFmpegCommandTests(unittest.TestCase):
                         source, _selection(), 12000, config)
                     self.assertEqual(command[command.index("-i") + 1], source)
                     self.assertEqual(
-                        command[command.index("-dts_delta_threshold") + 1], "1")
+                        command[command.index("-dts_delta_threshold") + 1], "10")
                     self.assertNotIn("-copyts", command)
                     self.assertNotIn("-timeout", command)
 
