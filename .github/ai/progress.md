@@ -2,7 +2,7 @@
 
 > **Rules**:
 > - **Single-Writer**: Only `Orchestrator` appends entries to this file.
-> - **20-Entry Cap**: Never rotate or truncate this file manually. When entries exceed 20, run `bash .github/ai/scripts/ai-rotate-progress.sh`.
+> - **20-Entry Cap**: Never rotate or truncate this file manually. When entries exceed 20, prepare a snapshot, run `.github/workflow/scripts/ai-rotate-progress.py` on it, then apply the transaction with `ai-lock.py`.
 > - **Format**: Every event header must strictly follow `## YYYY-MM-DD HH:MM - <Short Summary>`.
 
 ---

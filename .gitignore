@@ -1,3 +1,7 @@
 /build/
 **/__pycache__/
 **/.pytest_cache/
+.github/ai/.lock
+.github/ai/.lock-journal/
+.github/ai/.lock-prepare/
+.github/ai/.lock-committed/
