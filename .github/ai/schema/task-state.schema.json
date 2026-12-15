@@ -64,7 +64,7 @@
             "$ref": "#/$defs/taskId"
           },
           "uniqueItems": true,
-          "description": "Task IDs that must be done first. Must not contain the task's own id (checked by ai-validate.sh)."
+          "description": "Task IDs that must be done first. Must not contain the task's own id (checked by ai-validate.py)."
         }
       }
     },
@@ -81,7 +81,7 @@
     "session_history": {
       "type": "array",
       "maxItems": 5,
-      "description": "Newest first. At most 5 entries; the Orchestrator drops the oldest entry manually when adding a new one. Not handled by ai-rotate-progress.sh.",
+      "description": "Newest first. At most 5 entries; the Orchestrator drops the oldest entry manually when adding a new one. Not handled by ai-rotate-progress.py.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -121,7 +121,7 @@
         "task_id_prefix": {
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
-          "description": "Required in practice: the Decomposer uses it to build task IDs (ai-validate.sh warns if missing)."
+          "description": "Required in practice: the Decomposer uses it to build task IDs (ai-validate.py warns if missing)."
         }
       },
       "description": "Execution environment metadata for Agents-window and git worktree sessions."

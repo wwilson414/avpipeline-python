@@ -1,37 +1,17 @@
-#!/usr/bin/env bash
-# Validate .github/ai/tasks.md: task structure, dependency graph, and
-# consistency with task-state.json (current_task is authoritative for status).
-#
-# Section kinds are decided by the heading prefix:
-#   "Deferred ..."    -> inactive, rows must have status 'deferred'
-#   "Superseded ..."  -> inactive, rows must have status 'superseded'
-#   anything else     -> active, full validation
-# Inactive rows are not schedulable: they need no Priority column and are
-# excluded from the dependency graph, but their IDs and executors are checked.
-#
-# Executors come from .github/agents/*.agent.md (file-name slug), minus
-# NON_EXECUTORS, and the schema agent enum must match those files.
-#
-# Run inside the orchestrator lock. Exit 1 on any error.
-set -uo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-cd "$ROOT"
-
-PY=""
-for c in python3 python py; do
-  command -v "$c" >/dev/null 2>&1 && { PY="$c"; break; }
-done
-[ -n "$PY" ] || { echo "ERROR: python not found (need python3)" >&2; exit 2; }
-
-"$PY" - <<'PY'
+#!/usr/bin/env python3
 import glob, json, os, re, subprocess, sys
+from pathlib import Path
 
-PATH = ".github/ai/tasks.md"
-STATE_PATH = ".github/ai/task-state.json"
-SCHEMA_PATH = ".github/ai/schema/task-state.schema.json"
-AGENT_DIR = ".github/agents"
+script_dir = Path(__file__).resolve().parent
+installed = script_dir.parent.name == "workflow" and script_dir.parent.parent.name == ".github"
+root = script_dir.parent.parent.parent if installed else script_dir.parent.parent
+ai_dir = root / ".github" / "ai" if installed else root / "ai"
+AI = ai_dir.relative_to(root).as_posix()
+os.chdir(root)
+PATH = f"{AI}/tasks.md"
+STATE_PATH = f"{AI}/task-state.json"
+SCHEMA_PATH = f"{AI}/schema/task-state.schema.json"
+AGENT_DIR = ".github/agents" if ai_dir.parent.name == ".github" else "agents"
 STATUS = {"pending", "in-progress", "review", "done", "blocked"}
 ACTIVE = {"in-progress", "review"}
 PRIO = {"P0": 0, "P1": 1, "P2": 2}
@@ -39,7 +19,8 @@ PRIO = {"P0": 0, "P1": 1, "P2": 2}
 NON_EXECUTORS = {"orchestrator", "planner", "decomposer"}
 ACTIVE_HEADER = ("ID", "Task", "Executor", "Priority", "Status", "Depends On", "Acceptance Gate")
 INACTIVE_HEADER = ("ID", "Task", "Executor", "Status", "Depends On", "Acceptance Gate")
-TASK_ID = re.compile(r"^(?:T[0-9]+(?:\.[0-9]+)*|TASK-[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]+)$")
+TASK_ID_PATTERN = r"(?:T[0-9]+(?:\.[0-9]+)*|TASK-[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]+)"
+TASK_ID = re.compile(rf"^{TASK_ID_PATTERN}$")
 
 # Inactive section kinds: heading prefix -> the only status allowed in rows.
 INACTIVE = {"deferred": "deferred", "superseded": "superseded"}
@@ -62,12 +43,10 @@ if not AGENTS:
     err(f"no agent definitions found under {AGENT_DIR}/")
 try:
     schema = json.loads(read(SCHEMA_PATH))
-    schema_agents = set(schema["$defs"]["agent"]["enum"])
-    if AGENTS and schema_agents != AGENTS:
-        err(f"{SCHEMA_PATH}: agent enum {sorted(schema_agents)} differs from "
-            f"{AGENT_DIR}/*{SUFFIX} {sorted(AGENTS)}")
+    if schema["$defs"]["agent"].get("type") != "string":
+        err(f"{SCHEMA_PATH}: $defs.agent must accept agent slugs as strings")
 except FileNotFoundError:
-    warns.append(f"{SCHEMA_PATH} not found; agent enum check skipped")
+    err(f"{SCHEMA_PATH} not found")
 except (KeyError, TypeError, ValueError) as e:
     err(f"{SCHEMA_PATH}: cannot read $defs.agent.enum: {e}")
 
@@ -108,92 +87,26 @@ def parse_tables(src):
         i += 1
     return out
 
-def heading_tasks(src, report_errors=True):
-    """Parse heading-style tasks, including their acceptance checkboxes."""
-    lines = src.splitlines()
-    result = []
-    for i, line in enumerate(lines):
-        match = re.match(r"^###\s+\[([^\]]*)\]\s+(\S+)\s*:\s*(.*)$", line)
-        if not match:
-            if report_errors and re.match(r"^###\s+\[.*\]\s+TASK-", line):
-                err(f"{PATH}:{i + 1}: malformed task heading")
-            continue
-        checked, tid, title = match.groups()
-        end = next((j for j in range(i + 1, len(lines))
-                    if re.match(r"^#{1,3}\s+", lines[j])), len(lines))
-        block = lines[i + 1:end]
-        fields = {}
-        criteria = []
-        in_criteria = False
-        for item in block:
-            field = re.match(r"^-\s+\*\*([^*]+)\*\*:\s*(.*)$", item)
-            if field:
-                name, value = field.groups()
-                if name in fields and report_errors:
-                    err(f"{PATH}:{i + 1}: {tid}: duplicate {name} field")
-                fields[name] = value.replace("`", "").strip()
-                in_criteria = name == "Acceptance Criteria"
-            elif in_criteria:
-                criterion = re.match(r"^\s+-\s+\[([ xX])\]\s+(\S.*)$", item)
-                if criterion:
-                    criteria.append((criterion.group(1), criterion.group(2)))
-                elif report_errors and re.match(r"^\s+-\s+", item):
-                    err(f"{PATH}:{i + 1}: {tid}: invalid acceptance criterion '{item.strip()}'")
-        status = {"todo": "pending", "in-review": "review"}.get(
-            fields.get("Status"), fields.get("Status"))
-        priority = {"high": "P0", "medium": "P1", "low": "P2"}.get(
-            fields.get("Priority", "").lower(), fields.get("Priority"))
-        row = {
-            "ID": tid, "Task": title, "Executor": fields.get("Assigned Role", "").lower(),
-            "Priority": priority, "Status": status,
-            "Depends On": fields.get("Depends On", ""),
-            "Acceptance Gate": "; ".join(value for _, value in criteria),
-        }
-        if report_errors:
-            if checked not in (" ", "x", "X"):
-                err(f"{PATH}:{i + 1}: {tid}: invalid task checkbox '[{checked}]'")
-            if not TASK_ID.fullmatch(tid):
-                err(f"{PATH}:{i + 1}: invalid task ID '{tid}'")
-            if not title:
-                err(f"{PATH}:{i + 1}: {tid}: task title must not be empty")
-            if status not in STATUS:
-                err(f"{PATH}:{i + 1}: {tid}: invalid status '{fields.get('Status')}'")
-            if priority not in PRIO:
-                err(f"{PATH}:{i + 1}: {tid}: invalid priority '{fields.get('Priority')}'")
-            if row["Executor"] not in EXEC:
-                err(f"{PATH}:{i + 1}: {tid}: invalid executor '{row['Executor']}'")
-            if not fields.get("Depends On"):
-                err(f"{PATH}:{i + 1}: {tid}: missing or empty Depends On field")
-            if not criteria:
-                err(f"{PATH}:{i + 1}: {tid}: no acceptance criteria found")
-            if (checked.lower() == "x") != (status == "done"):
-                err(f"{PATH}:{i + 1}: {tid}: task checkbox and done status disagree")
-            if status == "done" and any(mark == " " for mark, _ in criteria):
-                err(f"{PATH}:{i + 1}: {tid}: done task has unchecked acceptance criteria")
-        result.append((i + 1, row))
-    return result
-
 def active_rows(src):
     res = {}
     for heading, header, rows in parse_tables(src):
         if section_kind(heading) != "active" or "Status" not in header:
             continue
-        for ln, cells in rows:
+        for _, cells in rows:
             if len(cells) == len(header):
                 row = dict(zip(header, cells))
                 res[row.get("ID", cells[0])] = row
-    for _, row in heading_tasks(src, report_errors=False):
-        res[row["ID"]] = row
     return res
 
 # ---- parse tasks
+if re.search(r"(?m)^#{1,6}\s+\[[ xX]\]\s+TASK-[A-Za-z0-9]", text):
+    err(f"{PATH}: heading-style tasks are not schedulable; convert them to the task table")
+
 tasks = {}      # active, schedulable rows
 inactive = {}   # id -> (kind, line)  deferred / superseded rows
 for heading, header, rows in parse_tables(text):
     kind = section_kind(heading)
     is_inactive = kind != "active"
-    if "Status" not in header and not is_inactive:
-        continue
     if len(set(header)) != len(header):
         err(f"{PATH}: table '{heading}' has duplicate column names")
         continue
@@ -232,12 +145,35 @@ for heading, header, rows in parse_tables(text):
             err(f"{PATH}:{ln}: {tid}: invalid priority '{row['Priority']}'")
         tasks[tid] = row
 
-for ln, row in heading_tasks(text):
-    tid = row["ID"]
-    if tid in tasks or tid in inactive:
-        err(f"{PATH}:{ln}: duplicate task ID {tid}")
-    else:
-        tasks[tid] = row
+# ---- archived task IDs and task conservation
+archived = {}
+archive_path = f"{AI}/archive/tasks-archive.md"
+try:
+    archive_text = read(archive_path)
+except FileNotFoundError:
+    err(f"{archive_path} not found")
+    archive_text = ""
+for heading, header, rows in parse_tables(archive_text):
+    if not heading.strip().lower().startswith("archived "):
+        continue
+    if "ID" not in header or "Status" not in header:
+        err(f"{archive_path}: archived task table '{heading}' must include ID and Status")
+        continue
+    for ln, cells in rows:
+        if len(cells) != len(header):
+            err(f"{archive_path}:{ln}: {len(cells)} cells, header has {len(header)}")
+            continue
+        row = dict(zip(header, cells))
+        tid, status = row["ID"], row["Status"].lower()
+        if not TASK_ID.match(tid):
+            err(f"{archive_path}:{ln}: invalid archived task ID '{tid}'")
+        if status != "done":
+            err(f"{archive_path}:{ln}: archived task {tid} must have status 'done'")
+        if tid in archived:
+            err(f"{archive_path}:{ln}: duplicate archived task ID {tid}")
+        if tid in tasks or tid in inactive:
+            err(f"{archive_path}:{ln}: task ID {tid} is both active/inactive and archived")
+        archived[tid] = status
 
 # ---- dependencies
 def deps(row):
@@ -255,7 +191,7 @@ for tid, row in tasks.items():
         elif d in inactive:
             err(f"{tid}: depends on {inactive[d][0]} task '{d}' "
                 f"(not schedulable; remove or replace the dependency)")
-        elif d not in tasks:
+        elif d not in tasks and archived.get(d) != "done":
             err(f"{tid}: depends on unknown task '{d}'")
 
 # cycle detection (iterative, no recursion limit)
@@ -309,11 +245,13 @@ if len(active_ids) > 1:
 
 # ---- consistency with task-state.json
 state = None
+state_loaded = False
 try:
     state = json.loads(read(STATE_PATH))
+    state_loaded = True
 except FileNotFoundError:
     warns.append(f"{STATE_PATH} not found; consistency check skipped")
-except Exception as e:
+except (OSError, UnicodeError, ValueError) as e:
     err(f"{STATE_PATH}: invalid JSON: {e}")
 
 if isinstance(state, dict):
@@ -324,7 +262,7 @@ if isinstance(state, dict):
     elif isinstance(cur, dict):
         cid = cur.get("id")
         if cid not in tasks:
-            err(f"current_task {cid} not found in tasks.md")
+            err(f"current_task {cid} not found in tasks.md active tables")
         else:
             row = tasks[cid]
             if row["Status"] != cur.get("status"):
@@ -336,24 +274,45 @@ if isinstance(state, dict):
             others = [t for t in active_ids if t != cid]
             if others:
                 err(f"tasks.md has other in-progress/review tasks besides {cid}: {others}")
+        if cur.get("agent") not in AGENTS:
+            err(f"current_task agent '{cur.get('agent')}' has no matching {SUFFIX} definition")
+    if state.get("status") == "complete":
+        unfinished = [tid for tid, row in tasks.items() if row.get("Status") != "done"]
+        if unfinished:
+            err(f"global status is complete but schedulable task(s) remain: {unfinished}")
+elif state_loaded:
+    err(f"{STATE_PATH}: top-level value must be an object")
 
-# ---- no illegal status regressions vs git HEAD
+# ---- transitions and removals against the original transaction snapshot
 old = None
-try:
-    old = subprocess.run(["git", "show", f"HEAD:{PATH}"], capture_output=True,
-                         text=True, check=True).stdout
-except Exception:
-    pass  # new file or no git history
+before_path = os.environ.get("AI_TASKS_BEFORE")
+if before_path:
+    try:
+        old = read(before_path)
+    except (OSError, UnicodeError) as e:
+        err(f"cannot read original task snapshot {before_path}: {e}")
+else:
+    try:
+        old = subprocess.run(["git", "show", f"HEAD:{PATH}"], capture_output=True,
+                             text=True, encoding="utf-8", check=True).stdout
+    except subprocess.CalledProcessError:
+        pass  # new file or no Git history for standalone validation
+    except FileNotFoundError:
+        warns.append("git not found; task history check skipped")
 if old is not None:
-    handoff = read(".github/ai/handoff.md")
+    old_active = active_rows(old)
+    for tid, row in old_active.items():
+        if tid not in tasks and tid not in inactive and archived.get(tid) != "done":
+            err(f"{tid}: removed from tasks.md without being deferred, superseded, or archived as done")
+    handoff = read(f"{AI}/handoff.md")
     approved_reopens = set(re.findall(
         r"(?m)^\s*-\s*\*\*Human-Approved Reopen\*\*:\s*"
-        r"(TASK-[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]+)\s*(?:—|$)",
+        rf"({TASK_ID_PATTERN})\s*(?:—|$)",
         handoff,
     ))
     current = state.get("current_task") if isinstance(state, dict) else None
     current_id = current.get("id") if isinstance(current, dict) else None
-    for tid, orow in active_rows(old).items():
+    for tid, orow in old_active.items():
         if tid not in tasks:
             continue  # removed, archived or moved to an inactive section
         before, after = orow.get("Status"), tasks[tid]["Status"]
@@ -372,4 +331,3 @@ if errors:
         print("ERROR:", e)
     sys.exit(1)
 print(f"tasks.md OK ({len(tasks)} active, {len(inactive)} inactive tasks)")
-PY

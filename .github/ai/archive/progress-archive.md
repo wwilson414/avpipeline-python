@@ -6,10 +6,6 @@ role: archive
 
 <!-- ARCHIVE-INSERT-POINT: newest first. Insert new progress records immediately below this line. -->
 
-## YYYY-MM-DD HH:MM - <title>
-
-<Progress entry summary>
-
 ## 2026-12-03 23:13 - TASK-CORE-009 completed; TASK-CORE-006 unblocked
 
 - Reproduced a false stale event during continuous forwarding. TSDuck's `tables` plugin stores each complete table version once, so XML mtime does not signal repeated identical PAT/PMT sections.

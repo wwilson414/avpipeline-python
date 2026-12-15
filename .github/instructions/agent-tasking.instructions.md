@@ -13,6 +13,8 @@ description: "Use when handling implementation, debugging, troubleshooting, or c
 
 
 - For ad-hoc tasks, read the minimum number of files required. (For active multi-agent workflow tasks, follow the selective loading gate in `copilot-instructions.md` first.)
+- For formal workflow tasks, prepare a snapshot with `ai-lock.py` before reading workflow records.
+  Read and schedule from the prepared copy, never from live records during a multi-file apply.
 - Start with files explicitly referenced by the user.
 - If required to complete a correct fix, inspect only the minimum set of directly related files.
 - Read the minimum number of files required.

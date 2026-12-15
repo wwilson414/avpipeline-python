@@ -1,37 +1,27 @@
-#!/usr/bin/env bash
-# Keep the newest N events in progress.md; move displaced events to the
-# single running archive. Idempotent: re-running after a crash does not
-# duplicate archived events (compared by full event text, not by title).
-# Location: <repo>/.github/ai/scripts/ai-rotate-progress.sh
-# Usage: ai-rotate-progress.sh [keep=20]   (run while `ai-lock.sh hold` is active)
-#
-# Archive order: newest first, same as progress.md. Displaced events are
-# inserted right after the archive header, above older archived events.
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-cd "$ROOT"
-PROGRESS="$ROOT/.github/ai/progress.md"
-ARCHIVE="$ROOT/.github/ai/archive/progress-archive.md"
-KEEP="${1:-20}"
-
-case "$KEEP" in ''|*[!0-9]*) echo "keep must be a positive integer" >&2; exit 2 ;; esac
-[ "$KEEP" -ge 1 ] || { echo "keep must be >= 1" >&2; exit 2; }
-[ -f "$PROGRESS" ] || { echo "progress.md not found: $PROGRESS" >&2; exit 2; }
-
-PY=""
-for c in python3 python py; do
-  if command -v "$c" >/dev/null 2>&1; then PY="$c"; break; fi
-done
-[ -n "$PY" ] || { echo "python not found (need python3)" >&2; exit 2; }
-
-mkdir -p "$(dirname "$ARCHIVE")"
-
-"$PY" - "$PROGRESS" "$ARCHIVE" "$KEEP" <<'PY'
+#!/usr/bin/env python3
+import argparse
 import os, re, sys, tempfile
+from pathlib import Path
 
-progress, archive, keep = sys.argv[1], sys.argv[2], int(sys.argv[3])
+from stage_snapshot import staged_ai
+
+parser = argparse.ArgumentParser(description="Rotate staged progress events into the archive.")
+parser.add_argument("stage", type=Path, help="Directory prepared by ai-lock.py")
+parser.add_argument("keep", nargs="?", type=int, default=20)
+args = parser.parse_args()
+try:
+    ai_dir = staged_ai(args.stage)
+except (OSError, UnicodeError, ValueError) as error:
+    sys.exit(f"ERROR: invalid staging snapshot: {error}")
+keep = args.keep
+if keep < 1:
+    parser.error("keep must be >= 1")
+progress = str(ai_dir / "progress.md")
+archive = str(ai_dir / "archive" / "progress-archive.md")
+if not os.path.isfile(progress):
+    sys.exit(f"progress.md not found: {progress}")
+if not os.path.isfile(archive):
+    sys.exit(f"progress archive not found: {archive}")
 
 def read(p):
     with open(p, encoding="utf-8") as f:
@@ -55,6 +45,12 @@ def atomic_write(path, content):
 pat = re.compile(r"(?m)^## (?=\d{4}-\d{2}-\d{2} \d{2}:\d{2} - \S)")
 legacy_pat = re.compile(r"(?m)^[-*] \*\*\d{4}-\d{2}-\d{2} \d{2}:\d{2}\*\*:")
 stamp_pat = re.compile(r"^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) - ")
+
+def event_timestamp(event):
+    match = stamp_pat.match(event)
+    if match is None:
+        raise SystemExit("progress event has no canonical timestamp")
+    return match.group(1)
 
 def split_events(text):
     """Return (head, [event_text, ...], footer); each event ends with a blank line."""
@@ -85,32 +81,46 @@ if invalid:
     raise SystemExit(f"progress.md contains non-event level-2 heading: {invalid[0]}")
 
 head, events, footer = split_events(text)
+ordered_events = sorted(
+    events,
+    key=event_timestamp,
+    reverse=True,
+)
 
 if len(events) <= keep:
+    if events != ordered_events:
+        atomic_write(progress, head + "".join(ordered_events).rstrip("\n") + "\n\n" + footer)
     print(f"progress.md has {len(events)} events (<= {keep}); nothing to rotate")
     sys.exit(0)
 
-kept, displaced = events[:keep], events[keep:]
+kept, displaced = ordered_events[:keep], ordered_events[keep:]
 
 # 1) archive first. Dedupe by full event text so that two different events
 #    in the same minute are never confused with each other.
-arch_text = read(archive) if os.path.exists(archive) else ""
+arch_text = read(archive)
 arch_head, arch_events, _ = split_events(arch_text)
 if legacy_pat.search(arch_text):
     raise SystemExit(
         "progress-archive.md contains legacy dated bullet events; migrate the archive first"
     )
-if (not arch_events and arch_text.strip()
-        and "## YYYY-MM-DD HH:MM - <title>" not in arch_text):
+invalid_archive_headings = [
+    line for line in arch_text.splitlines()
+    if line.startswith("## ") and not pat.match(line)
+]
+if invalid_archive_headings:
     raise SystemExit(
-        "progress-archive.md has no canonical progress events; "
-        "migrate the archive before rotating"
+        "progress-archive.md contains a non-event level-2 heading; migrate the archive first"
     )
 seen = {e.strip() for e in arch_events}
 new = [e for e in displaced if e.strip() not in seen]
-if new:
-    merged = new + arch_events
-    merged.sort(key=lambda event: stamp_pat.match(event).group(1), reverse=True)
+merged = sorted(
+    new + arch_events,
+    key=event_timestamp,
+    reverse=True,
+)
+if new or merged != arch_events:
+    if arch_head and not arch_head.endswith("\n\n"):
+        arch_head = arch_head.rstrip("\n") + "\n\n"
     atomic_write(archive, (arch_head + "".join(merged)).rstrip("\n") + "\n")
 
 # 2) atomically rewrite progress.md (only after the archive is safely written)
@@ -121,4 +131,3 @@ atomic_write(progress, current.rstrip("\n") + "\n")
 
 print(f"rotated: kept {len(kept)}, archived {len(new)} "
       f"(skipped {len(displaced) - len(new)} duplicates) -> {archive}")
-PY
